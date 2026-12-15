@@ -1,0 +1,13 @@
+{
+    "name": "bowerbird-si/laravel-go-expression-language-conformance",
+    "description": "The PHP oracle for laravel-go-expression-language's conformance fixtures.",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": "^8.4",
+        "symfony/expression-language": "v8.2.1"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}
