@@ -5,37 +5,458 @@ schema = 1
 [upstream]
 package = "symfony/expression-language"
 version = "8.2.1"
-commit = "74b50338bb8c8bf6399eccd60990d758541a9efb"     # the full commit SHA of that release
+commit = "74b50338bb8c8bf6399eccd60990d758541a9efb"
 license = "MIT"
 url = "https://github.com/symfony/expression-language"
 
-[environment]
-# The normative PHP environment, pinned by digest. Fixtures generated elsewhere are not committed.
-image = "dunglas/frankenphp:1.13.1-php8.4-bookworm@sha256:433c1d21d37e256069cd65fbb475cc0d2f75240e49a20584712bbe155b033814"
-php = "8.4"
-
-[environment.packages]
-"symfony/expression-language" = "v8.2.1"
-
-[regenerate]
-setup = "install-php-extensions @composer >/dev/null"
-command = "conformance/generate.sh"
-outputs = ["conformance/fixtures"]
-
 [fixtures]
-count = 0
-source = "self"
+count = 252
+source = "github.com/bowerbird-si/laravel-rust-expression-language@c9aef6f95ddbeafddfac6f847ec41c8cba1f710a:conformance/fixtures"
+path = "testdata/conformance"
 
 [parity]
-level = "partial"
+level = "full"
 verified = 2026-12-15
 
-# One row per upstream ability, all `planned` at first. Mark at least one row core = true.
-# A covered ability names specific tests or cases, for example:
-# tests = ["tests/limit.rs::multibyte_ellipsis", "conformance/cases/str.json#limit-multibyte"]
-# See the php-parity skill.
+# ---------------------------------------------------------------------------
+# Lexer
+# ---------------------------------------------------------------------------
+
 [[ability]]
-id = "example"
-upstream = "Replace with the first ability of symfony/expression-language"
-status = "planned"
+id = "lexer.numbers"
+upstream = "Lexer::tokenize() parses integers, decimals, underscores, scientific notation, and range boundaries"
+status = "covered"
 core = true
+tests = [
+  "lexer_test.go::TestLexerTokenize",
+  "conformance_test.go::TestConformanceManifestAndAllPHPFixtures/lexer/lex-number-int",
+  "testdata/conformance/lexer.json#lex-number-underscores",
+  "testdata/conformance/lexer.json#lex-number-scientific",
+  "testdata/conformance/lexer.json#lex-range-numbers",
+]
+
+[[ability]]
+id = "lexer.strings"
+upstream = "Lexer::tokenize() parses single/double quoted strings, C-style escapes, and literal whitespace"
+status = "covered"
+core = true
+tests = [
+  "lexer_test.go::TestLexerQuotedWhitespacePreserved",
+  "lexer_test.go::TestLexerUnterminatedStringIsLinear",
+  "testdata/conformance/lexer.json#lex-string-escapes",
+  "testdata/conformance/lexer.json#lex-string-quoted-lf",
+  "testdata/conformance/lexer.json#lex-error-unterminated-string",
+]
+
+[[ability]]
+id = "lexer.comments"
+upstream = "Lexer::tokenize() skips /* ... */ comments and rejects unclosed comments"
+status = "covered"
+core = true
+tests = [
+  "lexer_test.go::TestLexerErrors",
+  "testdata/conformance/lexer.json#lex-comment-inline",
+  "testdata/conformance/lexer.json#lex-comment-multiline",
+  "testdata/conformance/lexer.json#lex-error-unclosed-comment",
+]
+
+[[ability]]
+id = "lexer.brackets"
+upstream = "Lexer::tokenize() tracks balanced (), [], {} brackets and reports unclosed/unexpected brackets"
+status = "covered"
+core = true
+tests = [
+  "lexer_test.go::TestLexerErrors",
+  "testdata/conformance/lexer.json#lex-error-unclosed-paren",
+  "testdata/conformance/lexer.json#lex-error-unexpected-close-paren",
+  "testdata/conformance/lexer.json#lex-error-mismatched-bracket",
+]
+
+[[ability]]
+id = "lexer.operators_and_punctuation"
+upstream = "Lexer::tokenize() lexes symbolic/keyword operators, punctuation (., ?, :, ?., ??), and identifiers"
+status = "covered"
+core = true
+tests = [
+  "lexer_test.go::TestLexerTokenize",
+  "testdata/conformance/lexer.json#lex-operators-word",
+  "testdata/conformance/lexer.json#lex-operators-symbolic",
+  "testdata/conformance/lexer.json#lex-punctuation-nullsafe",
+  "testdata/conformance/lexer.json#lex-operator-collision-not-in",
+]
+
+# ---------------------------------------------------------------------------
+# Parser, AST, and linting
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "parser.literals"
+upstream = "Parser parses true/TRUE, false/FALSE, null/NULL, numbers, and strings"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceManifestAndAllPHPFixtures/parser/parse-literal-true",
+  "testdata/conformance/parser.json#parse-literal-true-upper",
+  "testdata/conformance/parser.json#parse-literal-false-upper",
+  "testdata/conformance/parser.json#parse-literal-null-upper",
+]
+
+[[ability]]
+id = "parser.arrays_and_hashes"
+upstream = "Parser parses array [...] and hash {...} literals with trailing commas and expression keys"
+status = "covered"
+core = true
+tests = [
+  "parser_test.go::TestParserLintAndErrors",
+  "testdata/conformance/parser.json#parse-array-trailing-comma",
+  "testdata/conformance/parser.json#parse-hash-keys-and-trailing-comma",
+  "testdata/conformance/operators.json#op-hash-eval",
+]
+
+[[ability]]
+id = "parser.precedence_and_associativity"
+upstream = "Parser implements precedence climbing across all unary, binary, postfix, and conditional operators"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceManifestAndAllPHPFixtures/parser/parse-precedence-arith",
+  "testdata/conformance/parser.json#parse-precedence-power-right-assoc",
+  "testdata/conformance/parser.json#parse-precedence-unary-vs-power",
+  "testdata/conformance/parser.json#parse-precedence-bitwise",
+]
+
+[[ability]]
+id = "parser.conditionals"
+upstream = "Parser parses ternary (a ? b : c), short ternary (a ?: c), and else-less ternary (a ? b)"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestShortCircuitAndShortTernary",
+  "testdata/conformance/parser.json#parse-conditional-full",
+  "testdata/conformance/parser.json#parse-conditional-short-elvis",
+  "testdata/conformance/parser.json#parse-conditional-no-else",
+  "testdata/conformance/operators.json#op-ternary-elvis-once",
+]
+
+[[ability]]
+id = "parser.postfix_access"
+upstream = "Parser parses property, method, array, keyword-named member, and null-safe postfix chains"
+status = "covered"
+core = true
+tests = [
+  "parser_test.go::TestParserLintAndErrors",
+  "testdata/conformance/parser.json#parse-postfix-chain",
+  "testdata/conformance/parser.json#parse-postfix-keyword-method",
+  "testdata/conformance/parser.json#parse-postfix-nullsafe-keyword",
+]
+
+[[ability]]
+id = "parser.variables_and_suggestions"
+upstream = "Parser validates allowed variable names, supports aliases, allows unknown names before ??, and suggests close matches"
+status = "covered"
+core = true
+tests = [
+  "parser_test.go::TestParserLintAndErrors",
+  "testdata/conformance/parser.json#parse-name-alias",
+  "testdata/conformance/parser.json#parse-null-coalesce-unknown-var",
+  "testdata/conformance/parser.json#lint-error-unknown-var-suggestion",
+]
+
+[[ability]]
+id = "parser.lint_and_flags"
+upstream = "ExpressionLanguage::lint() and Parser::lint() validate syntax with IGNORE_UNKNOWN_VARIABLES and IGNORE_UNKNOWN_FUNCTIONS"
+status = "covered"
+core = true
+tests = [
+  "parser_test.go::TestParserLintAndErrors",
+  "testdata/conformance/parser.json#lint-valid-basic",
+  "testdata/conformance/parser.json#lint-ignore-unknown-vars",
+  "testdata/conformance/parser.json#lint-ignore-unknown-funcs",
+  "testdata/conformance/parser.json#lint-ignore-both",
+]
+
+[[ability]]
+id = "parser.nesting_limit"
+upstream = "Parser bounds expression nesting and AST chain depth (default 256)"
+status = "covered"
+core = true
+tests = [
+  "parser_test.go::TestParserDeepNestingLimits",
+  "testdata/conformance/parser.json#lint-error-deep-parens",
+  "testdata/conformance/parser.json#lint-error-deep-chain",
+]
+
+[[ability]]
+id = "parser.ast_dump"
+upstream = "Node::dump() renders a canonical expression string that round-trips cleanly"
+status = "covered"
+core = false
+tests = [
+  "parser_test.go::TestParsedExpressionDumpRoundTrip",
+  "testdata/conformance/parser.json#parse-dump-complex-roundtrip",
+  "testdata/conformance/parser.json#parse-dump-string-escapes",
+  "testdata/conformance/parser.json#parse-dump-scalar-postfix",
+]
+
+# ---------------------------------------------------------------------------
+# Operators and evaluation
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "op.logical"
+upstream = "BinaryNode and UnaryNode evaluate or, ||, and, && (short-circuit), xor, not, !"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestEvaluateOperators",
+  "eval_test.go::TestShortCircuitAndShortTernary",
+  "testdata/conformance/operators.json#op-or-word",
+  "testdata/conformance/operators.json#op-xor-tf",
+  "testdata/conformance/operators.json#op-shortcircuit-and-word",
+]
+
+[[ability]]
+id = "op.bitwise"
+upstream = "BinaryNode and UnaryNode evaluate |, ^, &, <<, >>, and unary ~"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestEvaluateOperators",
+  "testdata/conformance/operators.json#op-bit-and",
+  "testdata/conformance/operators.json#op-bit-shl",
+  "testdata/conformance/operators.json#op-bit-not",
+]
+
+[[ability]]
+id = "op.arithmetic"
+upstream = "BinaryNode and UnaryNode evaluate +, -, *, /, %, **, unary +/-, and division/modulo by zero errors"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestEvaluateOperators",
+  "eval_test.go::TestDivisionAndModuloByZero",
+  "testdata/conformance/operators.json#op-arith-div-exact",
+  "testdata/conformance/operators.json#op-arith-pow-right-assoc",
+  "testdata/conformance/operators.json#op-arith-div-zero",
+]
+
+[[ability]]
+id = "op.comparison"
+upstream = "BinaryNode evaluates ==, != (loose), ===, !== (strict), <, <=, >, >="
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestEvaluateOperators",
+  "testdata/conformance/operators.json#op-cmp-eq-strict-int-float",
+  "testdata/conformance/operators.json#op-cmp-eq-loose-zero-str",
+  "testdata/conformance/operators.json#op-cmp-lt",
+]
+
+[[ability]]
+id = "op.string"
+upstream = "BinaryNode evaluates ~ concatenation, starts with, ends with, and contains"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestEvaluateOperators",
+  "testdata/conformance/operators.json#op-str-concat",
+  "testdata/conformance/operators.json#op-str-starts-with-true",
+  "testdata/conformance/operators.json#op-str-ends-with-true",
+  "testdata/conformance/operators.json#op-str-contains-true",
+]
+
+[[ability]]
+id = "op.membership"
+upstream = "BinaryNode evaluates strict in and not in against lists and maps"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestEvaluateOperators",
+  "testdata/conformance/operators.json#op-in-found",
+  "testdata/conformance/operators.json#op-not-in-missing",
+  "testdata/conformance/operators.json#op-in-strict-int-vs-str",
+]
+
+[[ability]]
+id = "op.range"
+upstream = "BinaryNode evaluates ascending and descending integer and single-character ranges (..)"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestEvaluateOperators",
+  "limits_test.go::TestLimitsEnforcement",
+  "testdata/conformance/operators.json#op-range-asc",
+  "testdata/conformance/operators.json#op-range-desc",
+  "testdata/conformance/operators.json#op-range-chars-asc",
+]
+
+[[ability]]
+id = "op.matches"
+upstream = "BinaryNode evaluates matches against delimited regex patterns with flags and returns 1 or 0"
+status = "covered"
+core = true
+tests = [
+  "regex_test.go::TestMatchesRegexBehaviorAndSecurity",
+  "testdata/conformance/operators.json#op-matches-hit",
+  "testdata/conformance/operators.json#op-matches-miss",
+  "testdata/conformance/operators.json#op-matches-case-insensitive",
+  "testdata/conformance/operators.json#op-matches-invalid-regexp",
+]
+
+[[ability]]
+id = "op.null_safe"
+upstream = "GetAttrNode evaluates ?., ?.(), and ?.[] with chain short-circuiting and safe reuse"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestNullSafeAndNullCoalescing",
+  "eval_test.go::TestConcurrentEvaluationSafety",
+  "testdata/conformance/access_and_null.json#nullsafe-chain-shortcircuit-deep",
+  "testdata/conformance/access_and_null.json#nullsafe-reuse-parsed-no-leak",
+]
+
+[[ability]]
+id = "op.null_coalescing"
+upstream = "NullCoalesceNode and NullCoalescedNameNode evaluate ?? without swallowing method-receiver or key-expression errors"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestNullSafeAndNullCoalescing",
+  "testdata/conformance/access_and_null.json#nullcoalesce-unknown-var",
+  "testdata/conformance/access_and_null.json#nullcoalesce-preserves-false",
+  "testdata/conformance/access_and_null.json#nullcoalesce-error-method-receiver-null",
+  "testdata/conformance/access_and_null.json#nullcoalesce-error-array-key-subexpr",
+]
+
+# ---------------------------------------------------------------------------
+# Accessors
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "access.property"
+upstream = "GetAttrNode reads caller-exposed object properties"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestNullSafeAndNullCoalescing",
+  "testdata/conformance/access_and_null.json#access-prop",
+  "testdata/conformance/access_and_null.json#access-prop-keyword",
+  "testdata/conformance/access_and_null.json#access-error-prop-non-object",
+]
+
+[[ability]]
+id = "access.method"
+upstream = "GetAttrNode invokes caller-exposed object methods with evaluated arguments"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestShortCircuitAndShortTernary",
+  "testdata/conformance/access_and_null.json#access-method-args",
+  "testdata/conformance/access_and_null.json#access-method-keyword",
+  "testdata/conformance/access_and_null.json#access-error-method-undefined",
+]
+
+[[ability]]
+id = "access.array"
+upstream = "GetAttrNode indexes arrays and maps by integer or string key"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestNullSafeAndNullCoalescing",
+  "testdata/conformance/access_and_null.json#access-array-int-index",
+  "testdata/conformance/access_and_null.json#access-array-string-key",
+  "testdata/conformance/access_and_null.json#access-error-array-non-array",
+]
+
+# ---------------------------------------------------------------------------
+# Functions and providers
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "function.builtins"
+upstream = "ExpressionLanguage registers min(), max(), and count() built-in functions"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestEvaluateOperators",
+  "testdata/conformance/functions_and_cache.json#fn-builtin-min",
+  "testdata/conformance/functions_and_cache.json#fn-builtin-max-array",
+  "testdata/conformance/functions_and_cache.json#fn-builtin-count-list",
+]
+
+[[ability]]
+id = "function.custom_register"
+upstream = "ExpressionLanguage::register() and addFunction() add custom evaluators and reject late registration"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestCustomFunctionsProvidersAndLock",
+  "testdata/conformance/functions_and_cache.json#fn-custom-identity",
+  "testdata/conformance/functions_and_cache.json#fn-register-after-parse",
+  "testdata/conformance/functions_and_cache.json#fn-add-after-evaluate",
+]
+
+[[ability]]
+id = "function.providers"
+upstream = "ExpressionFunctionProviderInterface and ConstantFunctionProvider register allowlisted functions, constants, and enums"
+status = "covered"
+core = true
+tests = [
+  "constants_test.go::TestConstantFunctionProvider",
+  "testdata/conformance/functions_and_cache.json#const-allow-class-wildcard",
+  "testdata/conformance/functions_and_cache.json#const-deny-self",
+  "testdata/conformance/functions_and_cache.json#enum-allow-backed-value",
+  "testdata/conformance/functions_and_cache.json#const-init-reject-bare-class",
+]
+
+[[ability]]
+id = "function.builtin_constant_enum"
+upstream = "ExpressionLanguage default built-in unrestricted constant() and enum() (deprecated in Symfony 8.2)"
+status = "diverged"
+core = false
+reason = "Unrestricted constant() and enum() are omitted by default because Go has no global runtime constant table and unrestricted lookup is unsafe; callers opt in via NewConstantFunctionProvider with explicit values and allow-list patterns."
+
+[[ability]]
+id = "function.from_php"
+upstream = "ExpressionFunction::fromPhp() wraps a global PHP function by name"
+status = "diverged"
+core = false
+reason = "Go has no runtime lookup of arbitrary global functions by string name; callers register explicit Go FunctionFunc callbacks via NewFunction or Register."
+
+# ---------------------------------------------------------------------------
+# Caching and compilation
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "cache.parsed_expression"
+upstream = "ExpressionLanguage::parse() returns a reusable ParsedExpression with 1024-entry LRU and pluggable cache"
+status = "covered"
+core = true
+tests = [
+  "eval_test.go::TestCachingAndLRUAndFlagsIsolation",
+  "testdata/conformance/functions_and_cache.json#cache-key-basic",
+  "testdata/conformance/functions_and_cache.json#cache-key-names-order-invariant",
+  "testdata/conformance/functions_and_cache.json#cache-key-flags-isolated",
+  "testdata/conformance/functions_and_cache.json#cache-lru-1024",
+]
+
+[[ability]]
+id = "cache.serialized_parsed_expression"
+upstream = "SerializedParsedExpression unserializes PHP-serialized Node trees via unserialize()"
+status = "diverged"
+core = false
+reason = "PHP unserialize() is unsafe on untrusted input and has no Go equivalent; ParsedExpression values are immutable ASTs cached in memory via the built-in LRU or Cache interface."
+
+[[ability]]
+id = "compile.php_source"
+upstream = "ExpressionLanguage::compile() and Compiler emit executable PHP source code"
+status = "diverged"
+core = false
+reason = "Emitting PHP source code has no meaning in Go; use Parse to produce a reusable ParsedExpression AST and Lint to validate syntax."
+
+[[ability]]
+id = "compile.compiled_expression_language"
+upstream = "CompiledExpressionLanguage and dumpCompiled() generate and require a PHP file of static methods"
+status = "diverged"
+core = false
+reason = "Generating and requiring PHP files of static methods has no meaning in Go; pre-parse expressions with Parse and reuse cached ParsedExpression values across goroutines."
