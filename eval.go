@@ -291,12 +291,12 @@ func (s *evalState) evalMatches(subjectVal, patternVal any) (int64, error) {
 	}
 	if len(subj) > s.limits.MaxRegexInputBytes {
 		return 0, newRuntimeError(ErrLimitExceeded,
-			`Regexp "%s" passed to "matches" failed: subject length %d exceeds limit %d.`,
-			truncateDiagnostic(pat, 64), len(subj), s.limits.MaxRegexInputBytes,
+			`Regexp passed to "matches" failed: subject length %d exceeds limit %d.`,
+			len(subj), s.limits.MaxRegexInputBytes,
 		)
 	}
 
-	compiled, err := s.regexCache.getOrCompile(pat, s.limits.MaxRegexLength)
+	compiled, err := s.regexCache.getOrCompile(s.ctx, pat, s.limits.MaxRegexLength)
 	if err != nil {
 		return 0, err
 	}
@@ -399,8 +399,8 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 			if !isObjectValue(value) {
 				return nil, newRuntimeError(ErrRuntime,
 					`Unable to get property "%s" of non-object "%s".`,
-					truncateDiagnostic(n.Attribute.Dump(), 64),
-					truncateDiagnostic(n.Target.Dump(), 128),
+					dumpBounded(n.Attribute, 64),
+					dumpBounded(n.Target, 128),
 				)
 			}
 			if n.IsNullCoalesce {
@@ -408,7 +408,7 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 			}
 			return nil, newRuntimeError(ErrRuntime,
 				`Unable to get property "%s" of object "%s".`,
-				truncateDiagnostic(n.Attribute.Dump(), 64),
+				dumpBounded(n.Attribute, 64),
 				objectTypeName(value),
 			)
 		}
@@ -444,8 +444,8 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 		if !isObjectValue(value) {
 			return nil, newRuntimeError(ErrRuntime,
 				`Unable to call method "%s" of non-object "%s".`,
-				truncateDiagnostic(n.Attribute.Dump(), 64),
-				truncateDiagnostic(n.Target.Dump(), 128),
+				dumpBounded(n.Attribute, 64),
+				dumpBounded(n.Target, 128),
 			)
 		}
 
@@ -504,7 +504,7 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 			if !n.IsNullCoalesce || isObjectValue(value) {
 				return nil, newRuntimeError(ErrRuntime,
 					`Unable to get an item of non-array "%s".`,
-					truncateDiagnostic(n.Target.Dump(), 128),
+					dumpBounded(n.Target, 128),
 				)
 			}
 			// Scalar/null under null-coalesce: evaluate key first (matching Symfony's
@@ -561,7 +561,7 @@ func evalSubscriptLookup(container, key any, isNullCoalesce bool, targetNode Nod
 			if isNullCoalesce {
 				return nil, nil
 			}
-			return nil, newRuntimeError(ErrRuntime, `Unable to get an item of non-array "%s".`, truncateDiagnostic(targetNode.Dump(), 128))
+			return nil, newRuntimeError(ErrRuntime, `Unable to get an item of non-array "%s".`, dumpBounded(targetNode, 128))
 		}
 		if idx < 0 {
 			idx = int64(len(str)) + idx
@@ -654,10 +654,10 @@ func evalSubscriptLookup(container, key any, isNullCoalesce bool, targetNode Nod
 		if isNullCoalesce {
 			return nil, nil
 		}
-		return nil, newRuntimeError(ErrRuntime, `Undefined array key "%s".`, truncateDiagnostic(fmt.Sprint(nk), 64))
+		return nil, newRuntimeError(ErrRuntime, "Undefined array key.")
 	}
 
-	return nil, newRuntimeError(ErrRuntime, `Unable to get an item of non-array "%s".`, truncateDiagnostic(targetNode.Dump(), 128))
+	return nil, newRuntimeError(ErrRuntime, `Unable to get an item of non-array "%s".`, dumpBounded(targetNode, 128))
 }
 
 func sliceLookup(length int, get func(int) any, nk any, isNullCoalesce bool) (any, error) {
@@ -666,7 +666,7 @@ func sliceLookup(length int, get func(int) any, nk any, isNullCoalesce bool) (an
 		if isNullCoalesce {
 			return nil, nil
 		}
-		return nil, newRuntimeError(ErrRuntime, `Undefined array key "%s".`, truncateDiagnostic(fmt.Sprint(nk), 64))
+		return nil, newRuntimeError(ErrRuntime, "Undefined array key.")
 	}
 	return normalizeNumber(unwrapTypedNil(get(int(ik)))), nil
 }

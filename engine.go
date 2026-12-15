@@ -53,14 +53,19 @@ type ParsedExpression struct {
 	policyHash [32]byte
 	parseKey   [32]byte
 	validated  bool
+	buildErr   error
 }
 
-// NewParsedExpression constructs a [*ParsedExpression] from source and a deep
-// copy of nodes so caller mutations cannot alter the stored AST.
+// NewParsedExpression constructs a [*ParsedExpression] from source and a
+// validated, detached deep copy of nodes so caller mutations cannot alter the
+// stored AST. Any structural or constant-value error is recorded and returned
+// when the parsed expression is evaluated.
 func NewParsedExpression(expression string, nodes Node) *ParsedExpression {
+	cloned, err := cloneNodeChecked(nodes)
 	return &ParsedExpression{
 		expression: expression,
-		nodes:      cloneNode(nodes),
+		nodes:      cloned,
+		buildErr:   err,
 	}
 }
 
@@ -80,7 +85,11 @@ func (p *ParsedExpression) Nodes() Node {
 	if p == nil || p.nodes == nil {
 		return nil
 	}
-	return cloneNode(p.nodes)
+	cloned, err := cloneNodeChecked(p.nodes)
+	if err != nil {
+		return nil
+	}
+	return cloned
 }
 
 // Dump renders the parsed AST back into canonical expression syntax.
@@ -556,7 +565,13 @@ func (e *ExpressionLanguage) EvaluateParsed(parsed *ParsedExpression, values map
 // functions before evaluation.
 func (e *ExpressionLanguage) EvaluateParsedContext(ctx context.Context, parsed *ParsedExpression, values map[string]any) (any, error) {
 	_, fns, policyHash := e.lockAndGetParser()
-	if parsed == nil || parsed.nodes == nil {
+	if parsed == nil {
+		return nil, newRuntimeError(ErrInvalidConfig, "parsed expression is nil")
+	}
+	if parsed.buildErr != nil {
+		return nil, parsed.buildErr
+	}
+	if parsed.nodes == nil {
 		return nil, newRuntimeError(ErrInvalidConfig, "parsed expression is nil")
 	}
 	if ctx == nil {

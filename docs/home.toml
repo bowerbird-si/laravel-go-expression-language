@@ -3,7 +3,7 @@ lead = "Framework-free, reflection-free Go expression engine plus a Laravel for 
 install = "go get github.com/bowerbird-si/laravel-go-expression-language"
 
 [[feature]]
-title = "Full Symfony 8.2 operator set"
+title = "Symfony 8.2 operator set"
 text = "Supports arithmetic, bitwise, loose and strict equality, ranges (..), strict in/not in, starts/ends/contains, matches, ternary, null-safe (?. and ?.[]), and null-coalescing (??)."
 
 [[feature]]

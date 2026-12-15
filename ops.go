@@ -1213,11 +1213,15 @@ func iterateArrayEntries(st *evalState, v any, fn func(key, val any) (stop bool,
 		if err := st.addSteps(len(x)); err != nil {
 			return true, err
 		}
-		if err := st.chargeMemory(len(x) * 16); err != nil {
+		// Charge for both the sorted keys slice and the duplicate-key map.
+		if err := st.chargeMemory(len(x) * 80); err != nil {
 			return true, err
 		}
 		keys := make([]string, 0, len(x))
 		for k := range x {
+			if err := st.addSteps(len(k) / 64); err != nil {
+				return true, err
+			}
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
@@ -1282,12 +1286,18 @@ func iterateArrayEntries(st *evalState, v any, fn func(key, val any) (stop bool,
 		if err := st.addSteps(len(x)); err != nil {
 			return true, err
 		}
-		if err := st.chargeMemory(len(x) * 32); err != nil {
+		// Charge for both the entries slice and the duplicate-key map.
+		if err := st.chargeMemory(len(x) * 96); err != nil {
 			return true, err
 		}
 		entries := make([]MapEntry, 0, len(x))
 		seen := make(map[any]struct{}, len(x))
 		for k, val := range x {
+			if ks, ok := k.(string); ok {
+				if err := st.addSteps(len(ks) / 64); err != nil {
+					return true, err
+				}
+			}
 			nk, err := normalizePHPArrayKey(k)
 			if err != nil {
 				return true, err
@@ -1337,70 +1347,6 @@ func compareNormalizedKeys(a, b any) int {
 	return strings.Compare(as, bs)
 }
 
-func lookupNormalizedKey(container, nk any) (any, bool, error) {
-	if n, get, ok := sliceElementAccess(container); ok {
-		ik, isInt := nk.(int64)
-		if !isInt || ik < 0 || ik >= int64(n) {
-			return nil, false, nil
-		}
-		return get(int(ik)), true, nil
-	}
-	switch x := unwrapTypedNil(container).(type) {
-	case *OrderedMap:
-		if x == nil || x.index == nil {
-			return nil, false, nil
-		}
-		idx, ok := x.index[nk]
-		if !ok {
-			return nil, false, nil
-		}
-		return x.entries[idx].Value, true, nil
-	case map[string]any:
-		var sk string
-		switch k := nk.(type) {
-		case string:
-			sk = k
-		case int64:
-			sk = strconv.FormatInt(k, 10)
-		default:
-			return nil, false, nil
-		}
-		v, ok := x[sk]
-		return v, ok, nil
-	case map[int]any:
-		ik, isInt := nk.(int64)
-		if !isInt || ik < math.MinInt || ik > math.MaxInt {
-			return nil, false, nil
-		}
-		v, ok := x[int(ik)]
-		return v, ok, nil
-	case map[int64]any:
-		ik, isInt := nk.(int64)
-		if !isInt {
-			return nil, false, nil
-		}
-		v, ok := x[ik]
-		return v, ok, nil
-	case map[any]any:
-		if v, ok := x[nk]; ok {
-			return v, true, nil
-		}
-		if ik, isInt := nk.(int64); isInt {
-			if ik >= math.MinInt && ik <= math.MaxInt {
-				if v, ok := x[int(ik)]; ok {
-					return v, true, nil
-				}
-			}
-			if v, ok := x[strconv.FormatInt(ik, 10)]; ok {
-				return v, true, nil
-			}
-		}
-		return nil, false, nil
-	default:
-		return nil, false, nil
-	}
-}
-
 func arraysEqualDepth(st *evalState, a, b any, strict bool, depth int) (bool, error) {
 	la, ok1 := arrayLen(a)
 	lb, ok2 := arrayLen(b)
@@ -1433,12 +1379,15 @@ func arraysEqualDepth(st *evalState, a, b any, strict bool, depth int) (bool, er
 		}
 	}
 
-	// Strict equality preserves insertion order on *OrderedMap (matching PHP's ===).
-	if strict {
-		omA, isOMA := unwrapTypedNil(a).(*OrderedMap)
-		omB, isOMB := unwrapTypedNil(b).(*OrderedMap)
-		if isOMA && isOMB {
+	// Fast path for two *OrderedMap values (zero temporary allocation).
+	omA, isOMA := unwrapTypedNil(a).(*OrderedMap)
+	omB, isOMB := unwrapTypedNil(b).(*OrderedMap)
+	if isOMA && isOMB {
+		if strict {
 			for i := range omA.entries {
+				if err := st.step(); err != nil {
+					return false, err
+				}
 				if omA.entries[i].Key != omB.entries[i].Key {
 					return false, nil
 				}
@@ -1449,58 +1398,81 @@ func arraysEqualDepth(st *evalState, a, b any, strict bool, depth int) (bool, er
 			}
 			return true, nil
 		}
+		for _, ent := range omA.entries {
+			if err := st.step(); err != nil {
+				return false, err
+			}
+			idx, ok := omB.index[ent.Key]
+			if !ok {
+				return false, nil
+			}
+			eq, err := phpLooseEqualDepth(st, ent.Value, omB.entries[idx].Value, depth)
+			if err != nil || !eq {
+				return false, err
+			}
+		}
+		return true, nil
 	}
 
-	// General bounded comparison across mixed slices / *OrderedMap / native Go maps.
-	allMatch := true
-	idx := 0
-	omB, strictOrderB := unwrapTypedNil(b).(*OrderedMap)
-	_, err := iterateArrayEntries(st, a, func(k, va any) (bool, error) {
-		if strict && strictOrderB {
-			if idx >= len(omB.entries) || omB.entries[idx].Key != k {
-				allMatch = false
-				return true, nil
-			}
-			vb := omB.entries[idx].Value
-			idx++
-			eq, err := phpStrictEqualDepth(st, va, vb, depth)
-			if err != nil {
-				return true, err
-			}
-			if !eq {
-				allMatch = false
-				return true, nil
-			}
+	// Symmetric canonical comparison for mixed slices / *OrderedMap / native Go
+	// maps. Both operands go through iterateArrayEntries so duplicate normalized
+	// keys, supported key types (e.g. int32/bool in map[any]any), step/memory
+	// budgets, and strict ordering apply identically regardless of operand order.
+	collectEntries := func(v any, n int) ([]MapEntry, error) {
+		if err := st.chargeMemory(n * 32); err != nil {
+			return nil, err
+		}
+		out := make([]MapEntry, 0, n)
+		_, err := iterateArrayEntries(st, v, func(k, val any) (bool, error) {
+			out = append(out, MapEntry{Key: k, Value: val})
 			return false, nil
+		})
+		if err != nil {
+			return nil, err
 		}
+		return out, nil
+	}
 
-		vb, exists, err := lookupNormalizedKey(b, k)
-		if err != nil {
-			return true, err
-		}
-		if !exists {
-			allMatch = false
-			return true, nil
-		}
-		var eq bool
-		if strict {
-			eq, err = phpStrictEqualDepth(st, va, vb, depth)
-		} else {
-			eq, err = phpLooseEqualDepth(st, va, vb, depth)
-		}
-		if err != nil {
-			return true, err
-		}
-		if !eq {
-			allMatch = false
-			return true, nil
-		}
-		return false, nil
-	})
+	entriesA, err := collectEntries(a, la)
 	if err != nil {
 		return false, err
 	}
-	return allMatch, nil
+	entriesB, err := collectEntries(b, lb)
+	if err != nil {
+		return false, err
+	}
+
+	if strict {
+		for i := range entriesA {
+			if entriesA[i].Key != entriesB[i].Key {
+				return false, nil
+			}
+			eq, err := phpStrictEqualDepth(st, entriesA[i].Value, entriesB[i].Value, depth)
+			if err != nil || !eq {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+
+	if err := st.chargeMemory(len(entriesB) * 64); err != nil {
+		return false, err
+	}
+	mapB := make(map[any]any, len(entriesB))
+	for _, ent := range entriesB {
+		mapB[ent.Key] = ent.Value
+	}
+	for _, ent := range entriesA {
+		vb, exists := mapB[ent.Key]
+		if !exists {
+			return false, nil
+		}
+		eq, err := phpLooseEqualDepth(st, ent.Value, vb, depth)
+		if err != nil || !eq {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func compareArraysDepth(st *evalState, a, b any, depth int) (int, bool, error) {
@@ -1535,14 +1507,48 @@ func compareArraysDepth(st *evalState, a, b any, depth int) (int, bool, error) {
 		}
 	}
 
+	// Fast path for two *OrderedMap values.
+	omA, isOMA := unwrapTypedNil(a).(*OrderedMap)
+	omB, isOMB := unwrapTypedNil(b).(*OrderedMap)
+	if isOMA && isOMB {
+		for _, ent := range omA.entries {
+			if err := st.step(); err != nil {
+				return 0, false, err
+			}
+			idx, ok := omB.index[ent.Key]
+			if !ok {
+				return 0, false, nil
+			}
+			c, valid, err := phpCompareDepth(st, ent.Value, omB.entries[idx].Value, depth)
+			if err != nil || !valid {
+				return 0, false, err
+			}
+			if c != 0 {
+				return c, true, nil
+			}
+		}
+		return 0, true, nil
+	}
+
+	// Canonicalize b via iterateArrayEntries so duplicate normalized keys and
+	// all normalized key types (e.g. int32/bool in map[any]any) are checked.
+	if err := st.chargeMemory(lb * 64); err != nil {
+		return 0, false, err
+	}
+	mapB := make(map[any]any, lb)
+	_, err := iterateArrayEntries(st, b, func(k, vb any) (bool, error) {
+		mapB[k] = vb
+		return false, nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+
 	// Deterministic entry-order comparison.
 	cmpResult := 0
 	validResult := true
-	_, err := iterateArrayEntries(st, a, func(k, va any) (bool, error) {
-		vb, exists, err := lookupNormalizedKey(b, k)
-		if err != nil {
-			return true, err
-		}
+	_, err = iterateArrayEntries(st, a, func(k, va any) (bool, error) {
+		vb, exists := mapB[k]
 		if !exists {
 			validResult = false
 			return true, nil

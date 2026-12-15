@@ -148,6 +148,31 @@ func (p *Parser) parseWithVariables(stream *TokenStream, names []string, nameAli
 	if stream == nil || len(stream.tokens) == 0 {
 		return nil, nil, NewSyntaxError("Unexpected end of expression.", 1, "", "", nil)
 	}
+	if len(names)+len(nameAliases) > maxVariableNames {
+		return nil, nil, newSyntaxErrorWithCause(
+			fmt.Sprintf("Variable declaration count %d exceeds maximum allowed count of %d.", len(names)+len(nameAliases), maxVariableNames),
+			0, "", "", nil, ErrLimitExceeded,
+		)
+	}
+	totalNameBytes := 0
+	for _, n := range names {
+		totalNameBytes += len(n)
+		if totalNameBytes > maxVariableNameBytes {
+			return nil, nil, newSyntaxErrorWithCause(
+				fmt.Sprintf("Variable declaration bytes exceed maximum allowed limit of %d.", maxVariableNameBytes),
+				0, "", "", nil, ErrLimitExceeded,
+			)
+		}
+	}
+	for k, v := range nameAliases {
+		totalNameBytes += len(k) + len(v)
+		if totalNameBytes > maxVariableNameBytes {
+			return nil, nil, newSyntaxErrorWithCause(
+				fmt.Sprintf("Variable declaration bytes exceed maximum allowed limit of %d.", maxVariableNameBytes),
+				0, "", "", nil, ErrLimitExceeded,
+			)
+		}
+	}
 	nameSet := make(map[string]struct{}, len(names)+len(nameAliases))
 	proposals := make([]string, 0, len(names)+len(nameAliases))
 	for _, n := range names {

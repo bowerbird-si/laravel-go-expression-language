@@ -525,4 +525,143 @@ func TestPreParseBudgetsAtomicProviderAndDirectParser(t *testing.T) {
 	if _, err := prov.GetConstant("SECRET_CONST"); !errors.Is(err, el.ErrRuntime) || strings.Contains(err.Error(), "SECRET_CONST") {
 		t.Fatalf("GetConstant denied leaked name or wrong kind: %v", err)
 	}
+
+	// 5. Direct Parser.Parse/Lint enforces variable declaration budget.
+	tooManyNames := make([]string, 4100)
+	for i := range tooManyNames {
+		tooManyNames[i] = "n" + strings.Repeat("a", 1) + string(rune('a'+i%26)) + string(rune('0'+(i/26)%10)) + string(rune('0'+(i/260)%10)) + string(rune('0'+(i/2600)%10))
+	}
+	lexer := el.NewLexer()
+	stream, err := lexer.Tokenize("1")
+	if err != nil {
+		t.Fatalf("Tokenize: %v", err)
+	}
+	if _, err := parser.Parse(stream, tooManyNames, 0); !errors.Is(err, el.ErrLimitExceeded) {
+		t.Fatalf("direct parser.Parse with >4096 names = %v, want ErrLimitExceeded", err)
+	}
+}
+
+func TestRecheckRegressions(t *testing.T) {
+	t.Parallel()
+
+	// 1. External cache policy mismatch that reaches cache lookup (MaxNestingDepth differs, length passes).
+	shared := newMapCache()
+	permissive, err := el.New(el.WithCache(shared))
+	if err != nil {
+		t.Fatalf("New permissive: %v", err)
+	}
+	nested := "((((((1))))))"
+	if _, err := permissive.Parse(nested, nil); err != nil {
+		t.Fatalf("permissive Parse nested: %v", err)
+	}
+	shallowLimits := el.DefaultLimits()
+	shallowLimits.MaxNestingDepth = 3
+	shallowEngine, err := el.New(el.WithCache(shared), el.WithLimits(shallowLimits))
+	if err != nil {
+		t.Fatalf("New shallow: %v", err)
+	}
+	if _, err := shallowEngine.Parse(nested, nil); !errors.Is(err, el.ErrLimitExceeded) {
+		t.Fatalf("shallowEngine.Parse(nested) with warm shared cache = %v, want ErrLimitExceeded", err)
+	}
+
+	// 2. Typed-nil manual nodes & mutable ConstantNode.Value rejected cleanly without panic.
+	var typedNilBin *el.BinaryNode
+	pTypedNil := el.NewParsedExpression("nil", typedNilBin)
+	if _, err := permissive.EvaluateParsed(pTypedNil, nil); !errors.Is(err, el.ErrInvalidConfig) {
+		t.Fatalf("EvaluateParsed(typed-nil root) = %v, want ErrInvalidConfig", err)
+	}
+	var typedNilConst *el.ConstantNode
+	pTypedNilChild := el.NewParsedExpression("nilchild", &el.UnaryNode{Operator: "+", Node: typedNilConst})
+	if _, err := permissive.EvaluateParsed(pTypedNilChild, nil); !errors.Is(err, el.ErrInvalidConfig) {
+		t.Fatalf("EvaluateParsed(typed-nil child) = %v, want ErrInvalidConfig", err)
+	}
+	pMutableConst := el.NewParsedExpression("mut", &el.ConstantNode{Value: []int{1, 2, 3}})
+	if _, err := permissive.EvaluateParsed(pMutableConst, nil); !errors.Is(err, el.ErrInvalidConfig) {
+		t.Fatalf("EvaluateParsed(mutable ConstantNode) = %v, want ErrInvalidConfig", err)
+	}
+
+	// 3. AST String() formatter strictly caps output at <= 64 KiB.
+	bigStrExpr := `"` + strings.Repeat("A", 40000) + `" ~ "` + strings.Repeat("B", 40000) + `"`
+	bigLimits := el.DefaultLimits()
+	bigLimits.MaxExpressionLength = 100000
+	bigEngine, err := el.New(el.WithLimits(bigLimits))
+	if err != nil {
+		t.Fatalf("New bigEngine: %v", err)
+	}
+	bigParsed, err := bigEngine.Parse(bigStrExpr, nil)
+	if err != nil {
+		t.Fatalf("Parse bigStrExpr: %v", err)
+	}
+	if n := len(bigParsed.Nodes().String()); n > 64*1024 {
+		t.Fatalf("Nodes().String() len = %d, exceeds strict 64 KiB cap", n)
+	}
+
+	// 4. Runtime error redaction on oversized regex subject, map[any]any miss, and slice miss.
+	smallRegexLimits := el.DefaultLimits()
+	smallRegexLimits.MaxRegexInputBytes = 8
+	smallRegexEngine, err := el.New(el.WithLimits(smallRegexLimits))
+	if err != nil {
+		t.Fatalf("New smallRegexEngine: %v", err)
+	}
+	_, err = smallRegexEngine.Evaluate(`subj matches pat`, map[string]any{
+		"subj": "0123456789",
+		"pat":  "/SECRET_REGEX_TOKEN/",
+	})
+	if !errors.Is(err, el.ErrLimitExceeded) || strings.Contains(err.Error(), "SECRET_REGEX_TOKEN") {
+		t.Fatalf("oversized regex subject error leaked pattern or wrong kind: %v", err)
+	}
+	_, err = permissive.Evaluate(`m[k]`, map[string]any{
+		"m": map[any]any{"a": 1},
+		"k": "SECRET_ANY_MAP_KEY",
+	})
+	if !errors.Is(err, el.ErrRuntime) || strings.Contains(err.Error(), "SECRET_ANY_MAP_KEY") {
+		t.Fatalf("map[any]any miss leaked key or wrong kind: %v", err)
+	}
+	_, err = permissive.Evaluate(`s[k]`, map[string]any{
+		"s": []int{10, 20},
+		"k": "SECRET_SLICE_KEY",
+	})
+	if !errors.Is(err, el.ErrRuntime) || strings.Contains(err.Error(), "SECRET_SLICE_KEY") {
+		t.Fatalf("slice miss leaked key or wrong kind: %v", err)
+	}
+
+	// 5. PCRE /x quantifier whitespace and inline (?m) with default '$' fail closed.
+	if _, err := permissive.Evaluate(`"a{12}" matches "/^a{1 2}$/xD"`, nil); !errors.Is(err, el.ErrRegexUnsupported) {
+		t.Fatalf(`/^a{1 2}$/xD err = %v, want ErrRegexUnsupported`, err)
+	}
+	if _, err := permissive.Evaluate(`"foo\nbar" matches "/(?m)^foo$/"`, nil); !errors.Is(err, el.ErrRegexUnsupported) {
+		t.Fatalf(`/(?m)^foo$/ err = %v, want ErrRegexUnsupported`, err)
+	}
+
+	// 6. Symmetric mixed OrderedMap / native map strict equality and map[any]any key handling.
+	om := el.NewOrderedMap(2)
+	om.Set("b", int64(2))
+	om.Set("a", int64(1))
+	native := map[string]any{"a": int64(1), "b": int64(2)}
+	lr, err := permissive.Evaluate(`om === native`, map[string]any{"om": om, "native": native})
+	if err != nil {
+		t.Fatalf("om === native err: %v", err)
+	}
+	rl, err := permissive.Evaluate(`native === om`, map[string]any{"om": om, "native": native})
+	if err != nil {
+		t.Fatalf("native === om err: %v", err)
+	}
+	if lr != rl {
+		t.Fatalf("asymmetric strict equality: om===native is %v, native===om is %v", lr, rl)
+	}
+
+	// map[any]any with int32 key matches slice in both operand orders; duplicate normalized keys fail on either side.
+	anyInt32 := map[any]any{int32(0): "hello"}
+	eq1, err := permissive.Evaluate(`m == ["hello"]`, map[string]any{"m": anyInt32})
+	if err != nil || eq1 != true {
+		t.Fatalf(`map[any]any{int32(0):"hello"} == ["hello"] = (%v, %v), want (true, nil)`, eq1, err)
+	}
+	eq2, err := permissive.Evaluate(`["hello"] == m`, map[string]any{"m": anyInt32})
+	if err != nil || eq2 != true {
+		t.Fatalf(`["hello"] == map[any]any{int32(0):"hello"} = (%v, %v), want (true, nil)`, eq2, err)
+	}
+	dupAny := map[any]any{int32(1): "x", true: "y"}
+	if _, err := permissive.Evaluate(`["a", "b"] == m`, map[string]any{"m": dupAny}); !errors.Is(err, el.ErrRuntime) {
+		t.Fatalf("duplicate normalized key on RHS map[any]any err = %v, want ErrRuntime", err)
+	}
 }

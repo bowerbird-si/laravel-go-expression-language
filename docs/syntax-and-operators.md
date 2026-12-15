@@ -39,7 +39,7 @@ Operators are listed from lowest to highest precedence. Every binary operator is
 The `matches` operator takes a string subject on the left (`null` coerces to `""`) and a PCRE-delimited pattern on the right (for example `"/^[a-z]+$/i"`, `"#a/b#"`, `"{foo}ms"`):
 
 - Returns `int64(1)` on match and `int64(0)` on no match, matching PHP's `preg_match()`.
-- Supported flags: `i` (case-insensitive), `m` (multiline), `s` (dotall), `x` (free-spacing), `u` (strict UTF-8 validation), `U` (ungreedy), `D` (strict end-of-text `$`), `A` (anchored). Without `/m` or `/D`, `$` matches before an optional trailing newline (`(?:\n?\z)`), matching PHP PCRE.
+- Supported flags: `i` (case-insensitive), `m` (multiline), `s` (dotall), `x` (free-spacing), `u` (strict UTF-8 validation), `U` (ungreedy), `D` (strict end-of-text `$`), `A` (anchored). Without `/m` or `/D`, terminal `$` matches before an optional trailing newline (`(?:\n?\z)`), matching PHP PCRE; non-terminal `$`, inline `(?m)` without `/m` or `/D`, and `/x` whitespace inside `{...}` quantifiers fail closed with `ErrRegexUnsupported`.
 - Patterns compile on Go's linear-time RE2 engine to prevent catastrophic backtracking; compiled RE2 program complexity is also bounded to block counted-repetition blowups. Backreferences and lookarounds are rejected with `ErrRegexUnsupported`. Note that RE2 always operates on UTF-8 runes rather than raw bytes even without `/u`.
 - With `/u`, invalid UTF-8 in the pattern or subject fails closed with `ErrSyntax` / `ErrRuntime` instead of returning `0`.
 

@@ -9,6 +9,10 @@ import (
 	"strings"
 )
 
+// maxConstantNameBytes bounds constant name and pattern byte lengths before
+// scanning or regex matching in ConstantFunctionProvider.
+const maxConstantNameBytes = 4096
+
 // ConstantFunctionProvider provides the `constant()` and `enum()` expression
 // functions restricted to an explicit constant table and allow-list of patterns.
 //
@@ -36,8 +40,8 @@ func NewConstantFunctionProvider(constants map[string]any, allowedPatterns []str
 	normalized := make(map[string]any, len(constants))
 	classPrefixes := make(map[string]struct{})
 	for k, v := range constants {
-		if hasControlChar(k) || strings.Contains(k, `\\`) {
-			return nil, fmt.Errorf("%w: constant name contains forbidden characters", ErrInvalidConfig)
+		if len(k) > maxConstantNameBytes || hasControlChar(k) || strings.Contains(k, `\\`) {
+			return nil, fmt.Errorf("%w: constant name is invalid or exceeds maximum length", ErrInvalidConfig)
 		}
 		clean := trimSingleLeadingBackslash(k)
 		if _, dup := normalized[clean]; dup {
@@ -67,8 +71,8 @@ func NewConstantFunctionProvider(constants map[string]any, allowedPatterns []str
 			if pat == "" {
 				continue
 			}
-			if hasControlChar(pat) || strings.Contains(pat, `\\`) {
-				return nil, fmt.Errorf("%w: constant pattern contains forbidden characters", ErrInvalidConfig)
+			if len(pat) > maxConstantNameBytes || hasControlChar(pat) || strings.Contains(pat, `\\`) {
+				return nil, fmt.Errorf("%w: constant pattern is invalid or exceeds maximum length", ErrInvalidConfig)
 			}
 			cleanPat := strings.TrimPrefix(pat, `\`)
 			if !strings.Contains(cleanPat, "::") && !strings.Contains(cleanPat, "*") {
@@ -112,7 +116,7 @@ func (p *ConstantFunctionProvider) IsAllowed(name string) bool {
 	if p == nil || p.pattern == nil {
 		return false
 	}
-	if name == "" || hasControlChar(name) || strings.Contains(name, `\\`) {
+	if name == "" || len(name) > maxConstantNameBytes || hasControlChar(name) || strings.Contains(name, `\\`) {
 		return false
 	}
 	if isForbiddenScopeConstant(name) {
@@ -179,8 +183,8 @@ func isForbiddenScopeConstant(name string) bool {
 	if idx < 0 {
 		return false
 	}
-	prefix := strings.ToLower(s[:idx])
-	return prefix == "self" || prefix == "static" || prefix == "parent"
+	prefix := s[:idx]
+	return strings.EqualFold(prefix, "self") || strings.EqualFold(prefix, "static") || strings.EqualFold(prefix, "parent")
 }
 
 func trimSingleLeadingBackslash(s string) string {

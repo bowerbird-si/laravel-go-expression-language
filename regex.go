@@ -3,6 +3,7 @@
 package expressionlanguage
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"regexp/syntax"
@@ -44,7 +45,7 @@ func newRegexCacheManager(capacity int) *regexCacheManager {
 	}
 }
 
-func (m *regexCacheManager) getOrCompile(raw string, maxLen int) (*compiledRegex, error) {
+func (m *regexCacheManager) getOrCompile(ctx context.Context, raw string, maxLen int) (*compiledRegex, error) {
 	if len(raw) > maxLen {
 		return nil, newSyntaxErrorWithCause(
 			fmt.Sprintf(`Regexp length %d passed to "matches" exceeds maximum allowed length of %d bytes`, len(raw), maxLen),
@@ -69,6 +70,14 @@ func (m *regexCacheManager) getOrCompile(raw string, maxLen int) (*compiledRegex
 	}
 	if call, ok := m.inFlight[raw]; ok {
 		m.mu.Unlock()
+		if ctx != nil {
+			select {
+			case <-call.done:
+				return call.res, call.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		<-call.done
 		return call.res, call.err
 	}
@@ -213,8 +222,8 @@ func compilePCRERegex(raw string, maxLen int) (*compiledRegex, error) {
 	}
 	re2Pattern := prefix.String() + pattern
 
-	// Parse and compile to RE2 syntax.Prog first to reject oversized expanded
-	// repetition programs before regexp.Compile allocates the full engine.
+	// Parse and estimate expanded cost BEFORE Simplify() or syntax.Compile()
+	// so counted repetitions cannot allocate oversized intermediate trees.
 	parsedSyn, err := syntax.Parse(re2Pattern, syntax.Perl)
 	if err != nil {
 		cause := error(nil)
@@ -226,6 +235,12 @@ func compilePCRERegex(raw string, maxLen int) (*compiledRegex, error) {
 		return nil, newSyntaxErrorWithCause(
 			`Regexp passed to "matches" is not valid`,
 			0, "", "", nil, cause,
+		)
+	}
+	if est, ok := estimateRegexCost(parsedSyn, maxRegexProgInsts); !ok {
+		return nil, newSyntaxErrorWithCause(
+			fmt.Sprintf(`Regexp passed to "matches" exceeds maximum compiled complexity (%d > %d)`, est, maxRegexProgInsts),
+			0, "", "", nil, ErrLimitExceeded,
 		)
 	}
 	simp := parsedSyn.Simplify()
@@ -272,10 +287,15 @@ func (c *compiledRegex) match(st *evalState, _ string, subject string, maxInputB
 			`Regexp passed to "matches" failed: Malformed UTF-8 characters, possibly incorrectly encoded.`,
 		)
 	}
-	// Charge match work proportional to subject length and compiled program cost.
+	// Charge match work proportional to subject length and compiled program cost
+	// using int64 arithmetic so 32-bit targets cannot overflow and bypass the cap.
 	if st != nil {
-		workSteps := 1 + (len(subject)*max(c.progCost, 1))/16384
-		if err := st.addSteps(workSteps); err != nil {
+		work64 := int64(1) + (int64(len(subject))*int64(max(c.progCost, 1)))/16384
+		capSteps := int64(st.limits.MaxSteps) + 1
+		if work64 > capSteps {
+			work64 = capSteps
+		}
+		if err := st.addSteps(int(work64)); err != nil {
 			return 0, err
 		}
 	}
@@ -397,10 +417,26 @@ func translatePCREBody(body string, delim, closing byte, paired, flagX, phpTrail
 			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
 				continue
 			}
+			// Under /x, whitespace or comments inside `{...}` prevent PCRE from
+			// parsing it as a quantifier (e.g. `/^a{1 2}$/xD` matches literal
+			// "a{12}"). Reject rather than letting whitespace removal form a quantifier.
+			if c == '{' && braceHasExtendedWhitespace(body, i+1) {
+				return "", newSyntaxErrorWithCause(
+					`Regexp passed to "matches" uses whitespace or comments inside '{...}' under /x`,
+					0, "", "", nil, ErrRegexUnsupported,
+				)
+			}
 		}
 
 		if c == '(' {
 			parenDepth++
+			// Reject inline (?...m...) modifier combined with non-/m non-/D $ rewriting.
+			if phpTrailingNewlineDollar && inlineGroupModifiesM(body, i) {
+				return "", newSyntaxErrorWithCause(
+					`Regexp passed to "matches" combines inline (?m) modifier with default '$' semantics`,
+					0, "", "", nil, ErrRegexUnsupported,
+				)
+			}
 		} else if c == ')' && parenDepth > 0 {
 			parenDepth--
 		}
@@ -444,6 +480,109 @@ func isTerminalDollar(body string, start int, flagX bool) bool {
 		return c == '|'
 	}
 	return true
+}
+
+// estimateRegexCost bounds the expanded instruction count of a parsed RE2 AST
+// before Simplify() or syntax.Compile() runs, using saturating int64 math.
+func estimateRegexCost(re *syntax.Regexp, limit int) (int, bool) {
+	lim := int64(limit)
+	cost, ok := estimateRegexCostRec(re, lim)
+	if cost > lim {
+		return limit + 1, false
+	}
+	return int(cost), ok
+}
+
+func estimateRegexCostRec(re *syntax.Regexp, limit int64) (int64, bool) {
+	if re == nil {
+		return 1, true
+	}
+	switch re.Op {
+	case syntax.OpLiteral:
+		c := int64(max(len(re.Rune), 1))
+		return c, c <= limit
+	case syntax.OpCharClass:
+		c := int64(1 + len(re.Rune)/4)
+		return c, c <= limit
+	case syntax.OpRepeat:
+		sub, ok := estimateRegexCostRec(re.Sub[0], limit)
+		if !ok {
+			return limit + 1, false
+		}
+		mult := int64(re.Max)
+		if mult < 0 {
+			mult = int64(re.Min) + 1
+		}
+		if mult < 1 {
+			mult = 1
+		}
+		if sub > limit/mult+1 {
+			return limit + 1, false
+		}
+		c := sub*mult + 2
+		return c, c <= limit
+	default:
+		total := int64(1)
+		for _, sub := range re.Sub {
+			sc, ok := estimateRegexCostRec(sub, limit)
+			if !ok {
+				return limit + 1, false
+			}
+			total += sc
+			if total > limit {
+				return limit + 1, false
+			}
+		}
+		return total, total <= limit
+	}
+}
+
+func braceHasExtendedWhitespace(body string, start int) bool {
+	hasWS := false
+	for i := start; i < len(body); i++ {
+		c := body[i]
+		if c == '}' {
+			return hasWS
+		}
+		if c == '#' {
+			hasWS = true
+			for i < len(body) && body[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			hasWS = true
+			continue
+		}
+		if (c >= '0' && c <= '9') || c == ',' {
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+func inlineGroupModifiesM(body string, openParen int) bool {
+	if openParen+2 >= len(body) || body[openParen+1] != '?' {
+		return false
+	}
+	sawM := false
+	for i := openParen + 2; i < len(body); i++ {
+		c := body[i]
+		if c == ':' || c == ')' {
+			return sawM
+		}
+		if c == 'm' {
+			sawM = true
+			continue
+		}
+		if c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			continue
+		}
+		return false
+	}
+	return false
 }
 
 func isAlphaNum(c byte) bool {

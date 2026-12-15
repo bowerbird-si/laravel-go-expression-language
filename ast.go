@@ -227,21 +227,23 @@ func (n *ArrayNode) children() []Node {
 	return out
 }
 
-// Dump formats the array or hash literal.
-func (n *ArrayNode) Dump() string {
-	isList := true
+func (n *ArrayNode) isHash() bool {
 	for i, el := range n.Elements {
 		cn, ok := el.Key.(*ConstantNode)
-		if !ok {
-			isList = false
-			break
+		if !ok || cn == nil {
+			return true
 		}
 		iv, ok := cn.Value.(int64)
 		if !ok || iv != int64(i) {
-			isList = false
-			break
+			return true
 		}
 	}
+	return false
+}
+
+// Dump formats the array or hash literal.
+func (n *ArrayNode) Dump() string {
+	isList := !n.isHash()
 
 	var b strings.Builder
 	if isList {
@@ -513,179 +515,503 @@ func formatNodeAttr(v any) string {
 	}
 }
 
+type boundedBuilder struct {
+	b     strings.Builder
+	limit int
+}
+
+func (bb *boundedBuilder) remaining() int {
+	rem := bb.limit - bb.b.Len()
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (bb *boundedBuilder) writeString(s string) {
+	rem := bb.remaining()
+	if rem == 0 || len(s) == 0 {
+		return
+	}
+	if len(s) > rem {
+		s = s[:rem]
+	}
+	bb.b.WriteString(s)
+}
+
+func (bb *boundedBuilder) writeByte(c byte) {
+	if bb.remaining() == 0 {
+		return
+	}
+	bb.b.WriteByte(c)
+}
+
+func (bb *boundedBuilder) writeIndent(level int) {
+	for range level {
+		if bb.remaining() == 0 {
+			return
+		}
+		bb.writeString("    ")
+	}
+}
+
 func formatNodeTree(name, attrs string, children []Node) string {
 	const maxFormatBytes = 64 * 1024
-	var b strings.Builder
-	formatNodeTreeBounded(&b, name, attrs, children, 0, maxFormatBytes)
-	return b.String()
+	bb := &boundedBuilder{limit: maxFormatBytes}
+	formatNodeTreeBounded(bb, name, attrs, children, 0)
+	return bb.b.String()
 }
 
-func formatNodeTreeBounded(b *strings.Builder, name, attrs string, children []Node, indent, limit int) {
-	if b.Len() >= limit {
+// dumpBounded renders node in expression syntax up to at most limit bytes so
+// error diagnostics never allocate unbounded strings on deep or wide trees.
+func dumpBounded(node Node, limit int) string {
+	bb := &boundedBuilder{limit: limit}
+	dumpNodeBounded(bb, node, 0)
+	return bb.b.String()
+}
+
+func dumpNodeBounded(bb *boundedBuilder, node Node, depth int) {
+	if bb.remaining() == 0 || isNilNode(node) || depth > 64 {
 		return
-	}
-	writeIndent := func(level int) {
-		for range level {
-			b.WriteString("    ")
-		}
-	}
-	writeIndent(indent)
-	b.WriteString(name)
-	b.WriteByte('(')
-	b.WriteString(attrs)
-	if len(children) == 0 {
-		b.WriteByte(')')
-		return
-	}
-	b.WriteByte('\n')
-	for _, child := range children {
-		if child == nil {
-			continue
-		}
-		if b.Len() >= limit {
-			writeIndent(indent + 1)
-			b.WriteString("...(truncated)\n")
-			break
-		}
-		switch c := child.(type) {
-		case *ConstantNode:
-			formatNodeTreeBounded(b, "ConstantNode", fmt.Sprintf("value: %s", formatNodeAttr(c.Value)), nil, indent+1, limit)
-		case *NameNode:
-			formatNodeTreeBounded(b, "NameNode", fmt.Sprintf("name: '%s'", c.Name), nil, indent+1, limit)
-		case *NullCoalescedNameNode:
-			formatNodeTreeBounded(b, "NullCoalescedNameNode", fmt.Sprintf("name: '%s'", c.Name), nil, indent+1, limit)
-		case *UnaryNode:
-			formatNodeTreeBounded(b, "UnaryNode", fmt.Sprintf("operator: '%s'", c.Operator), c.children(), indent+1, limit)
-		case *BinaryNode:
-			formatNodeTreeBounded(b, "BinaryNode", fmt.Sprintf("operator: '%s'", c.Operator), c.children(), indent+1, limit)
-		case *ConditionalNode:
-			formatNodeTreeBounded(b, "ConditionalNode", "", c.children(), indent+1, limit)
-		case *NullCoalesceNode:
-			formatNodeTreeBounded(b, "NullCoalesceNode", "", c.children(), indent+1, limit)
-		case *ArrayNode:
-			formatNodeTreeBounded(b, "ArrayNode", "", c.children(), indent+1, limit)
-		case *ArgumentsNode:
-			formatNodeTreeBounded(b, "ArgumentsNode", "", c.Args, indent+1, limit)
-		case *FunctionNode:
-			formatNodeTreeBounded(b, "FunctionNode", fmt.Sprintf("name: '%s'", c.Name), c.children(), indent+1, limit)
-		case *GetAttrNode:
-			gaAttrs := fmt.Sprintf("type: %d, is_null_coalesce: %t, is_null_safe: %t", c.Type, c.IsNullCoalesce, c.IsNullSafe)
-			formatNodeTreeBounded(b, "GetAttrNode", gaAttrs, c.children(), indent+1, limit)
-		}
-		b.WriteByte('\n')
-	}
-	writeIndent(indent)
-	b.WriteByte(')')
-}
-
-// cloneNode returns an independent deep copy of root so external callers cannot
-// mutate cached ASTs across requests. Preserves short-ternary condition sharing
-// without expanding DAGs exponentially.
-func cloneNode(root Node) Node {
-	if root == nil {
-		return nil
-	}
-	memo := make(map[Node]Node)
-	return cloneNodeMemo(root, memo, 0, maxAllowedNestingDepth+64)
-}
-
-func cloneNodeMemo(node Node, memo map[Node]Node, depth, maxDepth int) Node {
-	if node == nil || depth > maxDepth {
-		return nil
-	}
-	if existing, ok := memo[node]; ok {
-		return existing
 	}
 	switch n := node.(type) {
 	case *ConstantNode:
+		bb.writeString(dumpConstantBounded(n, bb.remaining()))
+	case *NameNode:
+		bb.writeString(n.Name)
+	case *NullCoalescedNameNode:
+		bb.writeString(n.Name)
+	case *UnaryNode:
+		bb.writeByte('(')
+		bb.writeString(n.Operator)
+		if n.Operator == "not" {
+			bb.writeByte(' ')
+		}
+		dumpNodeBounded(bb, n.Node, depth+1)
+		bb.writeByte(')')
+	case *BinaryNode:
+		bb.writeByte('(')
+		dumpNodeBounded(bb, n.Left, depth+1)
+		bb.writeByte(' ')
+		bb.writeString(n.Operator)
+		bb.writeByte(' ')
+		dumpNodeBounded(bb, n.Right, depth+1)
+		bb.writeByte(')')
+	case *ConditionalNode:
+		bb.writeByte('(')
+		dumpNodeBounded(bb, n.Condition, depth+1)
+		if n.IsShortTernary {
+			bb.writeString(" ?: ")
+		} else {
+			bb.writeString(" ? ")
+			dumpNodeBounded(bb, n.TrueExpr, depth+1)
+			bb.writeString(" : ")
+		}
+		dumpNodeBounded(bb, n.FalseExpr, depth+1)
+		bb.writeByte(')')
+	case *NullCoalesceNode:
+		bb.writeByte('(')
+		dumpNodeBounded(bb, n.Left, depth+1)
+		bb.writeString(" ?? ")
+		dumpNodeBounded(bb, n.Right, depth+1)
+		bb.writeByte(')')
+	case *ArrayNode:
+		if n.isHash() {
+			bb.writeByte('{')
+			for i, el := range n.Elements {
+				if i > 0 {
+					bb.writeString(", ")
+				}
+				dumpNodeBounded(bb, el.Key, depth+1)
+				bb.writeString(": ")
+				dumpNodeBounded(bb, el.Value, depth+1)
+				if bb.remaining() == 0 {
+					break
+				}
+			}
+			bb.writeByte('}')
+		} else {
+			bb.writeByte('[')
+			for i, el := range n.Elements {
+				if i > 0 {
+					bb.writeString(", ")
+				}
+				dumpNodeBounded(bb, el.Value, depth+1)
+				if bb.remaining() == 0 {
+					break
+				}
+			}
+			bb.writeByte(']')
+		}
+	case *ArgumentsNode:
+		for i, a := range n.Args {
+			if i > 0 {
+				bb.writeString(", ")
+			}
+			dumpNodeBounded(bb, a, depth+1)
+			if bb.remaining() == 0 {
+				break
+			}
+		}
+	case *FunctionNode:
+		bb.writeString(n.Name)
+		bb.writeByte('(')
+		if n.Arguments != nil {
+			dumpNodeBounded(bb, n.Arguments, depth+1)
+		}
+		bb.writeByte(')')
+	case *GetAttrNode:
+		dumpNodeBounded(bb, n.Target, depth+1)
+		switch n.Type {
+		case PropertyCall:
+			if cn, ok := n.Attribute.(*ConstantNode); ok && cn != nil && cn.IsNullSafe {
+				bb.writeString("?.")
+			} else {
+				bb.writeByte('.')
+			}
+			dumpNodeBounded(bb, n.Attribute, depth+1)
+		case MethodCall:
+			if cn, ok := n.Attribute.(*ConstantNode); ok && cn != nil && cn.IsNullSafe {
+				bb.writeString("?.")
+			} else {
+				bb.writeByte('.')
+			}
+			dumpNodeBounded(bb, n.Attribute, depth+1)
+			bb.writeByte('(')
+			if n.Arguments != nil {
+				dumpNodeBounded(bb, n.Arguments, depth+1)
+			}
+			bb.writeByte(')')
+		case ArrayCall:
+			if n.IsNullSafe {
+				bb.writeString("?.[")
+			} else {
+				bb.writeByte('[')
+			}
+			dumpNodeBounded(bb, n.Attribute, depth+1)
+			bb.writeByte(']')
+		}
+	}
+}
+
+func dumpConstantBounded(n *ConstantNode, maxBytes int) string {
+	if s, ok := n.Value.(string); ok {
+		if n.IsIdentifier {
+			if len(s) > maxBytes {
+				return s[:maxBytes]
+			}
+			return s
+		}
+		if len(s) > maxBytes {
+			s = s[:maxBytes]
+		}
+		return dumpQuotedString(s)
+	}
+	return n.Dump()
+}
+
+func formatNodeTreeBounded(bb *boundedBuilder, name, attrs string, children []Node, indent int) {
+	if bb.remaining() == 0 {
+		return
+	}
+	bb.writeIndent(indent)
+	bb.writeString(name)
+	bb.writeByte('(')
+	bb.writeString(attrs)
+	if len(children) == 0 {
+		bb.writeByte(')')
+		return
+	}
+	bb.writeByte('\n')
+	for _, child := range children {
+		if isNilNode(child) {
+			continue
+		}
+		if bb.remaining() == 0 {
+			return
+		}
+		switch c := child.(type) {
+		case *ConstantNode:
+			formatNodeTreeBounded(bb, "ConstantNode", fmt.Sprintf("value: %s", formatNodeAttr(c.Value)), nil, indent+1)
+		case *NameNode:
+			formatNodeTreeBounded(bb, "NameNode", fmt.Sprintf("name: '%s'", c.Name), nil, indent+1)
+		case *NullCoalescedNameNode:
+			formatNodeTreeBounded(bb, "NullCoalescedNameNode", fmt.Sprintf("name: '%s'", c.Name), nil, indent+1)
+		case *UnaryNode:
+			formatNodeTreeBounded(bb, "UnaryNode", fmt.Sprintf("operator: '%s'", c.Operator), c.children(), indent+1)
+		case *BinaryNode:
+			formatNodeTreeBounded(bb, "BinaryNode", fmt.Sprintf("operator: '%s'", c.Operator), c.children(), indent+1)
+		case *ConditionalNode:
+			formatNodeTreeBounded(bb, "ConditionalNode", "", c.children(), indent+1)
+		case *NullCoalesceNode:
+			formatNodeTreeBounded(bb, "NullCoalesceNode", "", c.children(), indent+1)
+		case *ArrayNode:
+			formatNodeTreeBounded(bb, "ArrayNode", "", c.children(), indent+1)
+		case *ArgumentsNode:
+			formatNodeTreeBounded(bb, "ArgumentsNode", "", c.Args, indent+1)
+		case *FunctionNode:
+			formatNodeTreeBounded(bb, "FunctionNode", fmt.Sprintf("name: '%s'", c.Name), c.children(), indent+1)
+		case *GetAttrNode:
+			gaAttrs := fmt.Sprintf("type: %d, is_null_coalesce: %t, is_null_safe: %t", c.Type, c.IsNullCoalesce, c.IsNullSafe)
+			formatNodeTreeBounded(bb, "GetAttrNode", gaAttrs, c.children(), indent+1)
+		}
+		bb.writeByte('\n')
+	}
+	bb.writeIndent(indent)
+	bb.writeByte(')')
+}
+
+// isNilNode reports whether node is untyped nil or a typed-nil concrete AST
+// node pointer, preventing dereference panics on manually constructed ASTs.
+func isNilNode(node Node) bool {
+	if node == nil {
+		return true
+	}
+	switch n := node.(type) {
+	case *ConstantNode:
+		return n == nil
+	case *NameNode:
+		return n == nil
+	case *NullCoalescedNameNode:
+		return n == nil
+	case *UnaryNode:
+		return n == nil
+	case *BinaryNode:
+		return n == nil
+	case *ConditionalNode:
+		return n == nil
+	case *NullCoalesceNode:
+		return n == nil
+	case *ArrayNode:
+		return n == nil
+	case *ArgumentsNode:
+		return n == nil
+	case *FunctionNode:
+		return n == nil
+	case *GetAttrNode:
+		return n == nil
+	default:
+		return false
+	}
+}
+
+func validateConstantNodeValue(v any) (any, error) {
+	v = unwrapTypedNil(v)
+	if v == nil {
+		return nil, nil
+	}
+	nv := normalizeNumber(v)
+	switch nv.(type) {
+	case bool, int64, float64, string:
+		return nv, nil
+	default:
+		return nil, newRuntimeError(ErrInvalidConfig, "ConstantNode holds unsupported non-scalar value type %T", v)
+	}
+}
+
+// cloneNodeChecked returns an independent deep copy of root while enforcing
+// typed-nil safety, cycle detection, depth/node bounds, and scalar constant
+// immutability. Preserves short-ternary condition sharing without expanding
+// DAGs exponentially.
+func cloneNodeChecked(root Node) (Node, error) {
+	if isNilNode(root) {
+		return nil, newRuntimeError(ErrInvalidConfig, "parsed expression AST is nil")
+	}
+	st := &cloneState{
+		memo:     make(map[Node]Node),
+		visiting: make(map[Node]bool),
+		maxDepth: maxAllowedNestingDepth + 64,
+		maxNodes: maxAllowedNodes,
+	}
+	return st.clone(root, 1)
+}
+
+type cloneState struct {
+	memo     map[Node]Node
+	visiting map[Node]bool
+	nodes    int
+	maxDepth int
+	maxNodes int
+}
+
+func (st *cloneState) clone(node Node, depth int) (Node, error) {
+	if isNilNode(node) {
+		return nil, newRuntimeError(ErrInvalidConfig, "AST contains nil node")
+	}
+	if depth > st.maxDepth {
+		return nil, newRuntimeError(ErrLimitExceeded, "AST depth exceeds maximum allowed cloning depth")
+	}
+	if st.visiting[node] {
+		return nil, newRuntimeError(ErrInvalidConfig, "parsed expression AST contains a cycle")
+	}
+	if existing, ok := st.memo[node]; ok {
+		return existing, nil
+	}
+	st.nodes++
+	if st.nodes > st.maxNodes {
+		return nil, newRuntimeError(ErrLimitExceeded, "AST node count exceeds maximum allowed limit")
+	}
+
+	st.visiting[node] = true
+	defer delete(st.visiting, node)
+
+	switch n := node.(type) {
+	case *ConstantNode:
+		val, err := validateConstantNodeValue(n.Value)
+		if err != nil {
+			return nil, err
+		}
 		cp := &ConstantNode{
-			Value:        n.Value,
+			Value:        val,
 			IsIdentifier: n.IsIdentifier,
 			IsNullSafe:   n.IsNullSafe,
 		}
-		memo[node] = cp
-		return cp
+		st.memo[node] = cp
+		return cp, nil
 	case *NameNode:
 		cp := &NameNode{Name: n.Name}
-		memo[node] = cp
-		return cp
+		st.memo[node] = cp
+		return cp, nil
 	case *NullCoalescedNameNode:
 		cp := &NullCoalescedNameNode{Name: n.Name}
-		memo[node] = cp
-		return cp
+		st.memo[node] = cp
+		return cp, nil
 	case *UnaryNode:
-		cp := &UnaryNode{Operator: n.Operator}
-		memo[node] = cp
-		cp.Node = cloneNodeMemo(n.Node, memo, depth+1, maxDepth)
-		return cp
-	case *BinaryNode:
-		cp := &BinaryNode{Operator: n.Operator}
-		memo[node] = cp
-		cp.Left = cloneNodeMemo(n.Left, memo, depth+1, maxDepth)
-		cp.Right = cloneNodeMemo(n.Right, memo, depth+1, maxDepth)
-		return cp
-	case *ConditionalNode:
-		cp := &ConditionalNode{IsShortTernary: n.IsShortTernary}
-		memo[node] = cp
-		cp.Condition = cloneNodeMemo(n.Condition, memo, depth+1, maxDepth)
-		if n.IsShortTernary {
-			cp.TrueExpr = cp.Condition
-		} else {
-			cp.TrueExpr = cloneNodeMemo(n.TrueExpr, memo, depth+1, maxDepth)
+		child, err := st.clone(n.Node, depth+1)
+		if err != nil {
+			return nil, err
 		}
-		cp.FalseExpr = cloneNodeMemo(n.FalseExpr, memo, depth+1, maxDepth)
-		return cp
+		cp := &UnaryNode{Operator: n.Operator, Node: child}
+		st.memo[node] = cp
+		return cp, nil
+	case *BinaryNode:
+		left, err := st.clone(n.Left, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		right, err := st.clone(n.Right, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		cp := &BinaryNode{Operator: n.Operator, Left: left, Right: right}
+		st.memo[node] = cp
+		return cp, nil
+	case *ConditionalNode:
+		cond, err := st.clone(n.Condition, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		var trueExpr Node
+		if n.IsShortTernary {
+			trueExpr = cond
+		} else {
+			trueExpr, err = st.clone(n.TrueExpr, depth+1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		falseExpr, err := st.clone(n.FalseExpr, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		cp := &ConditionalNode{
+			Condition:      cond,
+			TrueExpr:       trueExpr,
+			FalseExpr:      falseExpr,
+			IsShortTernary: n.IsShortTernary,
+		}
+		st.memo[node] = cp
+		return cp, nil
 	case *NullCoalesceNode:
-		cp := &NullCoalesceNode{}
-		memo[node] = cp
-		cp.Left = cloneNodeMemo(n.Left, memo, depth+1, maxDepth)
-		cp.Right = cloneNodeMemo(n.Right, memo, depth+1, maxDepth)
-		return cp
+		left, err := st.clone(n.Left, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		right, err := st.clone(n.Right, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		cp := &NullCoalesceNode{Left: left, Right: right}
+		st.memo[node] = cp
+		return cp, nil
 	case *ArrayNode:
 		cp := &ArrayNode{index: n.index}
-		memo[node] = cp
 		if len(n.Elements) > 0 {
 			cp.Elements = make([]ArrayElement, len(n.Elements))
 			for i, el := range n.Elements {
-				cp.Elements[i] = ArrayElement{
-					Key:   cloneNodeMemo(el.Key, memo, depth+1, maxDepth),
-					Value: cloneNodeMemo(el.Value, memo, depth+1, maxDepth),
+				k, err := st.clone(el.Key, depth+1)
+				if err != nil {
+					return nil, err
 				}
+				v, err := st.clone(el.Value, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				cp.Elements[i] = ArrayElement{Key: k, Value: v}
 			}
 		}
-		return cp
+		st.memo[node] = cp
+		return cp, nil
 	case *ArgumentsNode:
 		cp := &ArgumentsNode{}
-		memo[node] = cp
 		if len(n.Args) > 0 {
 			cp.Args = make([]Node, len(n.Args))
 			for i, a := range n.Args {
-				cp.Args[i] = cloneNodeMemo(a, memo, depth+1, maxDepth)
+				ca, err := st.clone(a, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				cp.Args[i] = ca
 			}
 		}
-		return cp
+		st.memo[node] = cp
+		return cp, nil
 	case *FunctionNode:
 		cp := &FunctionNode{Name: n.Name}
-		memo[node] = cp
 		if n.Arguments != nil {
-			cp.Arguments = cloneNodeMemo(n.Arguments, memo, depth+1, maxDepth).(*ArgumentsNode)
+			clonedArgs, err := st.clone(n.Arguments, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			argsNode, ok := clonedArgs.(*ArgumentsNode)
+			if !ok {
+				return nil, newRuntimeError(ErrInvalidConfig, "FunctionNode arguments has invalid type")
+			}
+			cp.Arguments = argsNode
 		}
-		return cp
+		st.memo[node] = cp
+		return cp, nil
 	case *GetAttrNode:
+		target, err := st.clone(n.Target, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		attr, err := st.clone(n.Attribute, depth+1)
+		if err != nil {
+			return nil, err
+		}
 		cp := &GetAttrNode{
+			Target:         target,
+			Attribute:      attr,
 			Type:           n.Type,
 			IsNullSafe:     n.IsNullSafe,
 			IsNullCoalesce: n.IsNullCoalesce,
 		}
-		memo[node] = cp
-		cp.Target = cloneNodeMemo(n.Target, memo, depth+1, maxDepth)
-		cp.Attribute = cloneNodeMemo(n.Attribute, memo, depth+1, maxDepth)
 		if n.Arguments != nil {
-			cp.Arguments = cloneNodeMemo(n.Arguments, memo, depth+1, maxDepth).(*ArgumentsNode)
+			clonedArgs, err := st.clone(n.Arguments, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			argsNode, ok := clonedArgs.(*ArgumentsNode)
+			if !ok {
+				return nil, newRuntimeError(ErrInvalidConfig, "GetAttrNode arguments has invalid type")
+			}
+			cp.Arguments = argsNode
 		}
-		return cp
+		st.memo[node] = cp
+		return cp, nil
 	default:
-		return nil
+		return nil, newRuntimeError(ErrInvalidConfig, "unsupported AST node type %T", node)
 	}
 }
 
@@ -693,7 +1019,7 @@ func cloneNodeMemo(node Node, memo map[Node]Node, depth, maxDepth int) Node {
 // and function allow-list on manually constructed or foreign AST trees before
 // evaluation.
 func validateAST(root Node, limits Limits, functions map[string]FunctionFunc) error {
-	if root == nil {
+	if isNilNode(root) {
 		return newRuntimeError(ErrInvalidConfig, "parsed expression AST is nil")
 	}
 
@@ -742,33 +1068,40 @@ func validateAST(root Node, limits Limits, functions map[string]FunctionFunc) er
 		state[f.node] = stateVisiting
 
 		// Validate node shape & required non-nil children.
+		if isNilNode(f.node) {
+			return newRuntimeError(ErrInvalidConfig, "parsed expression AST contains nil node")
+		}
 		switch n := f.node.(type) {
-		case *ConstantNode, *NameNode, *NullCoalescedNameNode:
+		case *ConstantNode:
+			if _, err := validateConstantNodeValue(n.Value); err != nil {
+				return err
+			}
+		case *NameNode, *NullCoalescedNameNode:
 		case *UnaryNode:
-			if n.Node == nil {
+			if isNilNode(n.Node) {
 				return newRuntimeError(ErrInvalidConfig, "UnaryNode has nil operand")
 			}
 		case *BinaryNode:
-			if n.Left == nil || n.Right == nil {
+			if isNilNode(n.Left) || isNilNode(n.Right) {
 				return newRuntimeError(ErrInvalidConfig, "BinaryNode has nil operand")
 			}
 		case *ConditionalNode:
-			if n.Condition == nil || n.FalseExpr == nil || (!n.IsShortTernary && n.TrueExpr == nil) {
+			if isNilNode(n.Condition) || isNilNode(n.FalseExpr) || (!n.IsShortTernary && isNilNode(n.TrueExpr)) {
 				return newRuntimeError(ErrInvalidConfig, "ConditionalNode has nil branch")
 			}
 		case *NullCoalesceNode:
-			if n.Left == nil || n.Right == nil {
+			if isNilNode(n.Left) || isNilNode(n.Right) {
 				return newRuntimeError(ErrInvalidConfig, "NullCoalesceNode has nil operand")
 			}
 		case *ArrayNode:
 			for _, el := range n.Elements {
-				if el.Key == nil || el.Value == nil {
+				if isNilNode(el.Key) || isNilNode(el.Value) {
 					return newRuntimeError(ErrInvalidConfig, "ArrayNode element has nil key or value")
 				}
 			}
 		case *ArgumentsNode:
 			for _, a := range n.Args {
-				if a == nil {
+				if isNilNode(a) {
 					return newRuntimeError(ErrInvalidConfig, "ArgumentsNode has nil argument")
 				}
 			}
@@ -779,7 +1112,7 @@ func validateAST(root Node, limits Limits, functions map[string]FunctionFunc) er
 				}
 			}
 		case *GetAttrNode:
-			if n.Target == nil || n.Attribute == nil {
+			if isNilNode(n.Target) || isNilNode(n.Attribute) {
 				return newRuntimeError(ErrInvalidConfig, "GetAttrNode has nil target or attribute")
 			}
 			if n.Type != PropertyCall && n.Type != MethodCall && n.Type != ArrayCall {
