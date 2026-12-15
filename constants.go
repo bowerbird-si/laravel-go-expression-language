@@ -36,8 +36,25 @@ func NewConstantFunctionProvider(constants map[string]any, allowedPatterns []str
 	normalized := make(map[string]any, len(constants))
 	classPrefixes := make(map[string]struct{})
 	for k, v := range constants {
-		clean := strings.TrimPrefix(k, `\`)
-		normalized[clean] = normalizeNumber(v)
+		if hasControlChar(k) || strings.Contains(k, `\\`) {
+			return nil, fmt.Errorf("%w: constant name contains forbidden characters", ErrInvalidConfig)
+		}
+		clean := trimSingleLeadingBackslash(k)
+		if _, dup := normalized[clean]; dup {
+			return nil, fmt.Errorf("%w: duplicate canonical constant %q", ErrInvalidConfig, clean)
+		}
+		nv := normalizeNumber(v)
+		if ec, ok := nv.(EnumCase); ok && ec.Backed {
+			bn := normalizeNumber(ec.Value)
+			switch bn.(type) {
+			case string, int64:
+				ec.Value = bn
+				nv = ec
+			default:
+				return nil, fmt.Errorf("%w: backed enum case must have string or int value", ErrInvalidConfig)
+			}
+		}
+		normalized[clean] = nv
 		if idx := strings.Index(clean, "::"); idx > 0 {
 			classPrefixes[clean[:idx]] = struct{}{}
 		}
@@ -49,6 +66,9 @@ func NewConstantFunctionProvider(constants map[string]any, allowedPatterns []str
 		for _, pat := range allowedPatterns {
 			if pat == "" {
 				continue
+			}
+			if hasControlChar(pat) || strings.Contains(pat, `\\`) {
+				return nil, fmt.Errorf("%w: constant pattern contains forbidden characters", ErrInvalidConfig)
 			}
 			cleanPat := strings.TrimPrefix(pat, `\`)
 			if !strings.Contains(cleanPat, "::") && !strings.Contains(cleanPat, "*") {
@@ -92,6 +112,9 @@ func (p *ConstantFunctionProvider) IsAllowed(name string) bool {
 	if p == nil || p.pattern == nil {
 		return false
 	}
+	if name == "" || hasControlChar(name) || strings.Contains(name, `\\`) {
+		return false
+	}
 	if isForbiddenScopeConstant(name) {
 		return false
 	}
@@ -101,12 +124,12 @@ func (p *ConstantFunctionProvider) IsAllowed(name string) bool {
 // GetConstant resolves an allowed constant by name.
 func (p *ConstantFunctionProvider) GetConstant(name string) (any, error) {
 	if !p.IsAllowed(name) {
-		return nil, newRuntimeError(ErrRuntime, `Constant "%s" is not allowed.`, name)
+		return nil, newRuntimeError(ErrRuntime, "Constant is not allowed.")
 	}
 	clean := trimSingleLeadingBackslash(name)
 	v, ok := p.constants[clean]
 	if !ok {
-		return nil, newRuntimeError(ErrRuntime, `Undefined constant "%s".`, name)
+		return nil, newRuntimeError(ErrRuntime, "Undefined constant.")
 	}
 	return v, nil
 }
@@ -114,16 +137,16 @@ func (p *ConstantFunctionProvider) GetConstant(name string) (any, error) {
 // GetEnumCase resolves an allowed [EnumCase] by name.
 func (p *ConstantFunctionProvider) GetEnumCase(name string) (EnumCase, error) {
 	if !p.IsAllowed(name) {
-		return EnumCase{}, newRuntimeError(ErrRuntime, `Enum case "%s" is not allowed.`, name)
+		return EnumCase{}, newRuntimeError(ErrRuntime, "Enum case is not allowed.")
 	}
 	clean := trimSingleLeadingBackslash(name)
 	v, ok := p.constants[clean]
 	if !ok {
-		return EnumCase{}, newRuntimeError(ErrRuntime, `Undefined constant "%s".`, name)
+		return EnumCase{}, newRuntimeError(ErrRuntime, "Undefined constant.")
 	}
 	ec, ok := v.(EnumCase)
 	if !ok {
-		return EnumCase{}, newRuntimeError(ErrType, `The string "%s" is not the name of a valid enum case.`, name)
+		return EnumCase{}, newRuntimeError(ErrType, "The value is not the name of a valid enum case.")
 	}
 	return ec, nil
 }
@@ -165,4 +188,13 @@ func trimSingleLeadingBackslash(s string) string {
 		return s[1:]
 	}
 	return s
+}
+
+func hasControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }

@@ -12,8 +12,8 @@ Pass `expressionlanguage.WithLimits(limits)` (or set `cfg.Limits` in `laravelexp
 | `MaxTokens` | 8,192 | 1,000,000 | Total lexer tokens per expression |
 | `MaxNestingDepth` | 256 | 1,024 | Parser recursion and final AST depth |
 | `MaxNodes` | 4,096 | 1,000,000 | Total AST nodes in one expression |
-| `MaxSteps` | 10,000 | 10,000,000 | Evaluation steps (nodes, loops, comparisons, calls) |
-| `MaxMemoryBytes` | 1 MiB | 64 MiB | Transient allocations during one evaluation |
+| `MaxSteps` | 10,000 | 10,000,000 | Evaluation steps (nodes, loops, string/regex work, collection comparisons, calls) |
+| `MaxMemoryBytes` | 1 MiB | 64 MiB | Engine-allocated buffers during one evaluation (strings, ranges, arrays, hashes, call args; excludes Go runtime overhead and allocations inside custom callbacks) |
 | `MaxRangeLength` | 10,000 | 1,000,000 | Maximum element count for `..` ranges |
 | `MaxStringLength` | 256 KiB | 16 MiB | Maximum single string length produced during evaluation |
 | `MaxRegexLength` | 4,096 | 64 KiB | Maximum PCRE pattern length for `matches` |
@@ -49,7 +49,7 @@ All helpers resolve the application's `*laravelexpression.Service` from `ctx`:
 
 ## Form validation rule (`laravelexpression.Rule`)
 
-Attach `laravelexpression.Rule(allowedNames...)` to string fields in a Laravel form's `Rules()` method to reject invalid syntax, unknown variables, and unregistered functions at HTTP validation time:
+Attach `laravelexpression.Rule(allowedNames...)` to string fields in a Laravel form's `Rules()` method to reject invalid syntax, disallowed unknown variables (matching Symfony 8.2, `unknown ?? fallback` is intentionally accepted), and unregistered functions at HTTP validation time:
 
 - `.WithFlags(flags)`: pass `IgnoreUnknownVariables` or `IgnoreUnknownFunctions` when validating templates.
 - `.Message(template)`: override the field error message (supports `:attribute`).

@@ -7,7 +7,7 @@ Reference for every literal, comment, operator precedence tier, range, regex mat
 - **Booleans and null:** `true`, `TRUE`, `false`, `FALSE`, `null`, `NULL`.
 - **Numbers:** integers (`42`, `1_000`), decimals (`0.787`, `.1234`, `188_165.1_178`), and scientific notation (`1e3`, `1.99E+3`, `-.7_189e+10`). Integers evaluate as `int64`; literals with a decimal point, exponent, or `int64` overflow evaluate as `float64`.
 - **Strings:** single- or double-quoted strings with C-style backslash escapes (`\n`, `\r`, `\t`, `\v`, `\f`, `\a`, `\b`, `\\`, `\"`, `\'`, `\xHH`, octal `\0`–`\377`). Literal newlines and tabs inside quotes are preserved.
-- **Arrays and hashes:** `[1, 2, 3]` and `{a: 1, "b": 2, (expr): 3}` (trailing commas allowed).
+- **Arrays and hashes:** `[1, 2, 3]` and `{a: 1, "b": 2, (expr): 3}` (trailing commas allowed). Associative hashes evaluate to `*OrderedMap`, preserving insertion order for strict equality (`===`), relational comparisons, and `min`/`max`.
 - **Comments:** `/* ... */` (single-line or multi-line, non-nested). Unclosed comments fail with `ErrSyntax`.
 
 ## Operator precedence
@@ -39,9 +39,9 @@ Operators are listed from lowest to highest precedence. Every binary operator is
 The `matches` operator takes a string subject on the left (`null` coerces to `""`) and a PCRE-delimited pattern on the right (for example `"/^[a-z]+$/i"`, `"#a/b#"`, `"{foo}ms"`):
 
 - Returns `int64(1)` on match and `int64(0)` on no match, matching PHP's `preg_match()`.
-- Supported flags: `i` (case-insensitive), `m` (multiline), `s` (dotall), `x` (free-spacing), `u` (strict UTF-8 validation), `U` (ungreedy), `D` (end-of-text `$`), `A` (anchored).
-- Patterns compile on Go's linear-time RE2 engine to prevent catastrophic backtracking. Backreferences and lookarounds are rejected with `ErrRegexUnsupported`.
-- With `/u`, invalid UTF-8 in the subject fails closed with `ErrRuntime` instead of returning `0`.
+- Supported flags: `i` (case-insensitive), `m` (multiline), `s` (dotall), `x` (free-spacing), `u` (strict UTF-8 validation), `U` (ungreedy), `D` (strict end-of-text `$`), `A` (anchored). Without `/m` or `/D`, `$` matches before an optional trailing newline (`(?:\n?\z)`), matching PHP PCRE.
+- Patterns compile on Go's linear-time RE2 engine to prevent catastrophic backtracking; compiled RE2 program complexity is also bounded to block counted-repetition blowups. Backreferences and lookarounds are rejected with `ErrRegexUnsupported`. Note that RE2 always operates on UTF-8 runes rather than raw bytes even without `/u`.
+- With `/u`, invalid UTF-8 in the pattern or subject fails closed with `ErrSyntax` / `ErrRuntime` instead of returning `0`.
 
 ## Null-safe and null-coalescing chains
 

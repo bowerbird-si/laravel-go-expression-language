@@ -4,12 +4,22 @@ package expressionlanguage
 
 import (
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
 
+// maxValueComparisonDepth caps recursive comparisons on nested caller-provided
+// slices/maps so cyclic or deeply nested values cannot overflow the stack.
+const maxValueComparisonDepth = 64
+
+// maxNumericStringScanBytes caps the length of a string examined for PHP
+// numeric-string parsing before rejecting it as non-numeric.
+const maxNumericStringScanBytes = 1024
+
 // toBool converts a value to bool using PHP truthiness rules.
 func toBool(v any) bool {
+	v = unwrapTypedNil(v)
 	if v == nil {
 		return false
 	}
@@ -19,7 +29,8 @@ func toBool(v any) bool {
 	case int64:
 		return x != 0
 	case float64:
-		return x != 0 && !math.IsNaN(x)
+		// In PHP, (bool) NAN is true; only 0.0 / -0.0 is false.
+		return x != 0
 	case string:
 		return x != "" && x != "0"
 	case []any:
@@ -42,6 +53,8 @@ func toBool(v any) bool {
 		return len(x) > 0
 	case map[any]any:
 		return len(x) > 0
+	case *OrderedMap:
+		return x.Len() > 0
 	case Countable:
 		return x.Count() > 0
 	default:
@@ -52,6 +65,7 @@ func toBool(v any) bool {
 
 // toString converts a scalar value to string using PHP string coercion rules.
 func toString(v any) (string, error) {
+	v = unwrapTypedNil(v)
 	if v == nil {
 		return "", nil
 	}
@@ -88,52 +102,93 @@ func formatPHPFloat(f float64) string {
 	return strconv.FormatFloat(f, 'G', 14, 64)
 }
 
-// parseNumericString parses a PHP numeric string (trimmed whitespace, optional
-// sign, decimal/float/scientific). Returns (int64|float64, true) if numeric.
-func parseNumericString(s string) (any, bool) {
-	trimmed := strings.Trim(s, " \t\n\r\v\f")
-	if trimmed == "" {
-		return nil, false
-	}
-	// Reject Go-specific underscores, hex/inf/nan that PHP doesn't treat as numeric strings.
-	if strings.ContainsRune(trimmed, '_') {
-		return nil, false
-	}
-	if strings.EqualFold(trimmed, "inf") || strings.EqualFold(trimmed, "+inf") ||
-		strings.EqualFold(trimmed, "-inf") || strings.EqualFold(trimmed, "nan") ||
-		strings.EqualFold(trimmed, "+nan") || strings.EqualFold(trimmed, "-nan") ||
-		strings.EqualFold(trimmed, "infinity") {
-		return nil, false
-	}
-	// Must contain at least one digit.
-	hasDigit := false
-	for i := 0; i < len(trimmed); i++ {
-		if isDigit(trimmed[i]) {
-			hasDigit = true
-			break
+// parseNumericString validates and parses a strict PHP 8 decimal/scientific
+// numeric string (rejecting Go hex floats like "0x1p2" and underscores).
+func parseNumericString(st *evalState, s string) (any, bool, error) {
+	if st != nil {
+		if err := st.addSteps(1 + len(s)/4096); err != nil {
+			return nil, false, err
 		}
 	}
-	if !hasDigit {
-		return nil, false
+	if len(s) > maxNumericStringScanBytes {
+		// Trim check only if bounded; huge strings cannot be valid decimal literals.
+		trimmed := strings.Trim(s, " \t\n\r\v\f")
+		if len(trimmed) > maxNumericStringScanBytes {
+			return nil, false, nil
+		}
+		s = trimmed
+	} else {
+		s = strings.Trim(s, " \t\n\r\v\f")
 	}
-	isFloat := strings.ContainsAny(trimmed, ".eE")
+	if !isPHPDecimalGrammar(s) {
+		return nil, false, nil
+	}
+	isFloat := strings.ContainsAny(s, ".eE")
 	if !isFloat {
-		if iv, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
-			return iv, true
+		if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return iv, true, nil
 		}
 	}
-	fv, err := strconv.ParseFloat(trimmed, 64)
+	fv, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		if numErr, ok := err.(*strconv.NumError); ok && numErr.Err == strconv.ErrRange {
-			return fv, true
+			return fv, true, nil
 		}
-		return nil, false
+		return nil, false, nil
 	}
-	return fv, true
+	return fv, true, nil
+}
+
+// isPHPDecimalGrammar reports whether s matches:
+// ^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$
+func isPHPDecimalGrammar(s string) bool {
+	n := len(s)
+	if n == 0 {
+		return false
+	}
+	i := 0
+	if s[i] == '+' || s[i] == '-' {
+		i++
+		if i >= n {
+			return false
+		}
+	}
+	intDigits := 0
+	for i < n && isDigit(s[i]) {
+		intDigits++
+		i++
+	}
+	fracDigits := 0
+	if i < n && s[i] == '.' {
+		i++
+		for i < n && isDigit(s[i]) {
+			fracDigits++
+			i++
+		}
+	}
+	if intDigits == 0 && fracDigits == 0 {
+		return false
+	}
+	if i < n && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < n && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expDigits := 0
+		for i < n && isDigit(s[i]) {
+			expDigits++
+			i++
+		}
+		if expDigits == 0 {
+			return false
+		}
+	}
+	return i == n
 }
 
 // toNumber converts a value to int64 or float64 for PHP arithmetic operators.
-func toNumber(v any) (any, error) {
+func toNumber(st *evalState, v any) (any, error) {
+	v = unwrapTypedNil(v)
 	if v == nil {
 		return int64(0), nil
 	}
@@ -148,10 +203,14 @@ func toNumber(v any) (any, error) {
 		}
 		return int64(0), nil
 	case string:
-		if n, ok := parseNumericString(x); ok {
+		n, ok, err := parseNumericString(st, x)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
 			return n, nil
 		}
-		return nil, newRuntimeError(ErrType, "unsupported operand type: non-numeric string %q", x)
+		return nil, newRuntimeError(ErrType, "unsupported operand type: non-numeric string")
 	default:
 		return nil, newRuntimeError(ErrType, "unsupported operand type %T for arithmetic operation", v)
 	}
@@ -168,9 +227,25 @@ func asFloat(v any) float64 {
 	}
 }
 
+// floatToInt64 converts a float64 to int64 deterministically without undefined
+// overflow behavior for NaN, Inf, or out-of-range finite floats.
+func floatToInt64(f float64) int64 {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0
+	}
+	const maxInt64Float = 9223372036854775808.0 // 2^63
+	if f >= maxInt64Float {
+		return math.MaxInt64
+	}
+	if f < -maxInt64Float {
+		return math.MinInt64
+	}
+	return int64(f)
+}
+
 // toInt64 converts a value to int64 for bitwise operators and modulo.
-func toInt64(v any) (int64, error) {
-	num, err := toNumber(v)
+func toInt64(st *evalState, v any) (int64, error) {
+	num, err := toNumber(st, v)
 	if err != nil {
 		return 0, err
 	}
@@ -178,10 +253,7 @@ func toInt64(v any) (int64, error) {
 	case int64:
 		return x, nil
 	case float64:
-		if math.IsNaN(x) || math.IsInf(x, 0) {
-			return 0, nil
-		}
-		return int64(x), nil
+		return floatToInt64(x), nil
 	default:
 		return 0, newRuntimeError(ErrType, "cannot convert %T to integer", v)
 	}
@@ -192,9 +264,9 @@ func evalUnary(st *evalState, op string, val any) (any, error) {
 	case "!", "not":
 		return !toBool(val), nil
 	case "+":
-		return toNumber(val)
+		return toNumber(st, val)
 	case "-":
-		num, err := toNumber(val)
+		num, err := toNumber(st, val)
 		if err != nil {
 			return nil, err
 		}
@@ -212,7 +284,11 @@ func evalUnary(st *evalState, op string, val any) (any, error) {
 			if len(s) > st.limits.MaxStringLength {
 				return nil, newRuntimeError(ErrLimitExceeded, "string length %d exceeds limit %d", len(s), st.limits.MaxStringLength)
 			}
-			if err := st.chargeMemory(len(s)); err != nil {
+			// Reserve for both the working byte buffer and final immutable string copy.
+			if err := st.chargeMemory(len(s) * 2); err != nil {
+				return nil, err
+			}
+			if err := st.addSteps(1 + len(s)/4096); err != nil {
 				return nil, err
 			}
 			out := make([]byte, len(s))
@@ -221,7 +297,7 @@ func evalUnary(st *evalState, op string, val any) (any, error) {
 			}
 			return string(out), nil
 		}
-		iv, err := toInt64(val)
+		iv, err := toInt64(st, val)
 		if err != nil {
 			return nil, err
 		}
@@ -235,11 +311,11 @@ func evalAdd(st *evalState, left, right any) (any, error) {
 	if isArrayLikeValue(left) && isArrayLikeValue(right) {
 		return evalArrayUnion(st, left, right)
 	}
-	ln, err := toNumber(left)
+	ln, err := toNumber(st, left)
 	if err != nil {
 		return nil, err
 	}
-	rn, err := toNumber(right)
+	rn, err := toNumber(st, right)
 	if err != nil {
 		return nil, err
 	}
@@ -254,12 +330,12 @@ func evalAdd(st *evalState, left, right any) (any, error) {
 	return asFloat(ln) + asFloat(rn), nil
 }
 
-func evalSub(left, right any) (any, error) {
-	ln, err := toNumber(left)
+func evalSub(st *evalState, left, right any) (any, error) {
+	ln, err := toNumber(st, left)
 	if err != nil {
 		return nil, err
 	}
-	rn, err := toNumber(right)
+	rn, err := toNumber(st, right)
 	if err != nil {
 		return nil, err
 	}
@@ -274,12 +350,12 @@ func evalSub(left, right any) (any, error) {
 	return asFloat(ln) - asFloat(rn), nil
 }
 
-func evalMul(left, right any) (any, error) {
-	ln, err := toNumber(left)
+func evalMul(st *evalState, left, right any) (any, error) {
+	ln, err := toNumber(st, left)
 	if err != nil {
 		return nil, err
 	}
-	rn, err := toNumber(right)
+	rn, err := toNumber(st, right)
 	if err != nil {
 		return nil, err
 	}
@@ -311,12 +387,12 @@ func mulInt64Exact(a, b int64) (int64, bool) {
 	return p, true
 }
 
-func evalDiv(left, right any) (any, error) {
-	ln, err := toNumber(left)
+func evalDiv(st *evalState, left, right any) (any, error) {
+	ln, err := toNumber(st, left)
 	if err != nil {
 		return nil, err
 	}
-	rn, err := toNumber(right)
+	rn, err := toNumber(st, right)
 	if err != nil {
 		return nil, err
 	}
@@ -337,23 +413,23 @@ func evalDiv(left, right any) (any, error) {
 	return asFloat(ln) / asFloat(rn), nil
 }
 
-func evalMod(left, right any) (any, error) {
-	ln, err := toNumber(left)
+func evalMod(st *evalState, left, right any) (any, error) {
+	ln, err := toNumber(st, left)
 	if err != nil {
 		return nil, err
 	}
-	rn, err := toNumber(right)
+	rn, err := toNumber(st, right)
 	if err != nil {
 		return nil, err
 	}
 	if isZeroNum(rn) {
 		return nil, newRuntimeError(ErrDivisionByZero, "Modulo by zero.")
 	}
-	li, err := toInt64(ln)
+	li, err := toInt64(st, ln)
 	if err != nil {
 		return nil, err
 	}
-	ri, err := toInt64(rn)
+	ri, err := toInt64(st, rn)
 	if err != nil {
 		return nil, err
 	}
@@ -366,12 +442,12 @@ func evalMod(left, right any) (any, error) {
 	return li % ri, nil
 }
 
-func evalPow(left, right any) (any, error) {
-	ln, err := toNumber(left)
+func evalPow(st *evalState, left, right any) (any, error) {
+	ln, err := toNumber(st, left)
 	if err != nil {
 		return nil, err
 	}
-	rn, err := toNumber(right)
+	rn, err := toNumber(st, right)
 	if err != nil {
 		return nil, err
 	}
@@ -449,7 +525,10 @@ func evalBitwise(st *evalState, op string, left, right any) (any, error) {
 			if outLen > st.limits.MaxStringLength {
 				return nil, newRuntimeError(ErrLimitExceeded, "string length %d exceeds limit %d", outLen, st.limits.MaxStringLength)
 			}
-			if err := st.chargeMemory(outLen); err != nil {
+			if err := st.chargeMemory(outLen * 2); err != nil {
+				return nil, err
+			}
+			if err := st.addSteps(1 + outLen/4096); err != nil {
 				return nil, err
 			}
 			out := make([]byte, outLen)
@@ -474,11 +553,11 @@ func evalBitwise(st *evalState, op string, left, right any) (any, error) {
 		}
 	}
 
-	li, err := toInt64(left)
+	li, err := toInt64(st, left)
 	if err != nil {
 		return nil, err
 	}
-	ri, err := toInt64(right)
+	ri, err := toInt64(st, right)
 	if err != nil {
 		return nil, err
 	}
@@ -528,21 +607,30 @@ func evalConcat(st *evalState, left, right any) (any, error) {
 	if err := st.chargeMemory(total); err != nil {
 		return nil, err
 	}
+	if err := st.addSteps(1 + total/4096); err != nil {
+		return nil, err
+	}
 	return ls + rs, nil
 }
 
 // evalRange reproduces PHP's range($start, $end) with step=1 and strict
 // element count and memory bounds.
 func evalRange(st *evalState, left, right any) ([]any, error) {
-	l := normalizeNumber(left)
-	r := normalizeNumber(right)
+	l := normalizeNumber(unwrapTypedNil(left))
+	r := normalizeNumber(unwrapTypedNil(right))
 
 	// Single-byte string character ranges (non-numeric strings).
 	ls, lok := l.(string)
 	rs, rok := r.(string)
 	if lok && rok {
-		_, lNum := parseNumericString(ls)
-		_, rNum := parseNumericString(rs)
+		_, lNum, err := parseNumericString(st, ls)
+		if err != nil {
+			return nil, err
+		}
+		_, rNum, err := parseNumericString(st, rs)
+		if err != nil {
+			return nil, err
+		}
 		if !lNum && !rNum {
 			if len(ls) == 0 || len(rs) == 0 {
 				return nil, newRuntimeError(ErrRuntime, "range() arguments must not be empty strings")
@@ -572,11 +660,11 @@ func evalRange(st *evalState, left, right any) ([]any, error) {
 		}
 	}
 
-	ln, err := toNumber(l)
+	ln, err := toNumber(st, l)
 	if err != nil {
 		return nil, err
 	}
-	rn, err := toNumber(r)
+	rn, err := toNumber(st, r)
 	if err != nil {
 		return nil, err
 	}
@@ -639,13 +727,20 @@ func evalRange(st *evalState, left, right any) ([]any, error) {
 	return out, nil
 }
 
-// phpStrictEqual implements PHP's === operator.
+// phpStrictEqual implements PHP's === operator with bounded recursion depth.
 func phpStrictEqual(st *evalState, a, b any) (bool, error) {
+	return phpStrictEqualDepth(st, a, b, 0)
+}
+
+func phpStrictEqualDepth(st *evalState, a, b any, depth int) (bool, error) {
+	if depth > maxValueComparisonDepth {
+		return false, newRuntimeError(ErrLimitExceeded, "value comparison depth exceeds limit %d", maxValueComparisonDepth)
+	}
 	if err := st.step(); err != nil {
 		return false, err
 	}
-	a = normalizeNumber(a)
-	b = normalizeNumber(b)
+	a = normalizeNumber(unwrapTypedNil(a))
+	b = normalizeNumber(unwrapTypedNil(b))
 	if a == nil || b == nil {
 		return a == nil && b == nil, nil
 	}
@@ -661,16 +756,21 @@ func phpStrictEqual(st *evalState, a, b any) (bool, error) {
 		return ok && x == y, nil
 	case string:
 		y, ok := b.(string)
-		return ok && x == y, nil
+		if !ok {
+			return false, nil
+		}
+		if err := st.addSteps(min(len(x), len(y)) / 4096); err != nil {
+			return false, err
+		}
+		return x == y, nil
 	case EnumCase:
 		y, ok := b.(EnumCase)
-		return ok && x == y, nil
+		return ok && enumCasesEqual(x, y), nil
 	}
 
 	if isArrayLikeValue(a) && isArrayLikeValue(b) {
-		return arraysEqual(st, a, b, true)
+		return arraysEqualDepth(st, a, b, true, depth+1)
 	}
-	// Objects: reference equality for *Object.
 	if ox, ok := a.(*Object); ok {
 		oy, ok2 := b.(*Object)
 		return ok2 && ox == oy, nil
@@ -678,20 +778,25 @@ func phpStrictEqual(st *evalState, a, b any) (bool, error) {
 	return false, nil
 }
 
-// phpLooseEqual implements PHP 8.x's == operator.
+// phpLooseEqual implements PHP 8.x's == operator with bounded recursion depth.
 func phpLooseEqual(st *evalState, a, b any) (bool, error) {
+	return phpLooseEqualDepth(st, a, b, 0)
+}
+
+func phpLooseEqualDepth(st *evalState, a, b any, depth int) (bool, error) {
+	if depth > maxValueComparisonDepth {
+		return false, newRuntimeError(ErrLimitExceeded, "value comparison depth exceeds limit %d", maxValueComparisonDepth)
+	}
 	if err := st.step(); err != nil {
 		return false, err
 	}
-	a = normalizeNumber(a)
-	b = normalizeNumber(b)
+	a = normalizeNumber(unwrapTypedNil(a))
+	b = normalizeNumber(unwrapTypedNil(b))
 
-	// Identical scalars fast path.
 	if a == nil && b == nil {
 		return true, nil
 	}
 
-	// Bool on either side compares as bool.
 	if ab, ok := a.(bool); ok {
 		return ab == toBool(b), nil
 	}
@@ -699,7 +804,6 @@ func phpLooseEqual(st *evalState, a, b any) (bool, error) {
 		return toBool(a) == bb, nil
 	}
 
-	// Null on one side: null == "" / 0 / 0.0 / [] is true.
 	if a == nil {
 		return isNullEquivalent(b), nil
 	}
@@ -707,25 +811,38 @@ func phpLooseEqual(st *evalState, a, b any) (bool, error) {
 		return isNullEquivalent(a), nil
 	}
 
-	// Both strings: PHP 8 compares numerically if BOTH are numeric strings, else bytewise.
 	if as, aok := a.(string); aok {
 		if bs, bok := b.(string); bok {
-			if an, anOk := parseNumericString(as); anOk {
-				if bn, bnOk := parseNumericString(bs); bnOk {
+			an, anOk, err := parseNumericString(st, as)
+			if err != nil {
+				return false, err
+			}
+			if anOk {
+				bn, bnOk, err := parseNumericString(st, bs)
+				if err != nil {
+					return false, err
+				}
+				if bnOk {
 					return numbersEqual(an, bn), nil
 				}
+			}
+			if err := st.addSteps(min(len(as), len(bs)) / 4096); err != nil {
+				return false, err
 			}
 			return as == bs, nil
 		}
 	}
 
-	// Number vs number or number vs string (PHP 8: 0 == "foo" is FALSE, 0 == "0" is TRUE).
 	if isNumericValue(a) && isNumericValue(b) {
 		return numbersEqual(a, b), nil
 	}
 	if isNumericValue(a) {
 		if bs, ok := b.(string); ok {
-			if bn, ok := parseNumericString(bs); ok {
+			bn, ok, err := parseNumericString(st, bs)
+			if err != nil {
+				return false, err
+			}
+			if ok {
 				return numbersEqual(a, bn), nil
 			}
 			return false, nil
@@ -733,22 +850,24 @@ func phpLooseEqual(st *evalState, a, b any) (bool, error) {
 	}
 	if isNumericValue(b) {
 		if as, ok := a.(string); ok {
-			if an, ok := parseNumericString(as); ok {
+			an, ok, err := parseNumericString(st, as)
+			if err != nil {
+				return false, err
+			}
+			if ok {
 				return numbersEqual(an, b), nil
 			}
 			return false, nil
 		}
 	}
 
-	// Arrays.
 	if isArrayLikeValue(a) && isArrayLikeValue(b) {
-		return arraysEqual(st, a, b, false)
+		return arraysEqualDepth(st, a, b, false, depth+1)
 	}
 
-	// EnumCase.
 	if ax, ok := a.(EnumCase); ok {
 		bx, ok2 := b.(EnumCase)
-		return ok2 && ax == bx, nil
+		return ok2 && enumCasesEqual(ax, bx), nil
 	}
 	if ox, ok := a.(*Object); ok {
 		oy, ok2 := b.(*Object)
@@ -759,6 +878,7 @@ func phpLooseEqual(st *evalState, a, b any) (bool, error) {
 }
 
 func isNullEquivalent(v any) bool {
+	v = unwrapTypedNil(v)
 	switch x := normalizeNumber(v).(type) {
 	case nil:
 		return true
@@ -790,6 +910,8 @@ func isNullEquivalent(v any) bool {
 		return len(x) == 0
 	case map[any]any:
 		return len(x) == 0
+	case *OrderedMap:
+		return x.Len() == 0
 	default:
 		return false
 	}
@@ -838,16 +960,22 @@ func compareNumbers(a, b any) int {
 	}
 }
 
-// phpCompare implements PHP 8.x relational comparison (<, <=, >, >=).
-// Returns (-1, 0, 1) and ok=false when NaN makes ordered comparison false.
+// phpCompare implements PHP 8.x relational comparison (<, <=, >, >=) with
+// bounded recursion depth and deterministic collection ordering.
 func phpCompare(st *evalState, a, b any) (int, bool, error) {
+	return phpCompareDepth(st, a, b, 0)
+}
+
+func phpCompareDepth(st *evalState, a, b any, depth int) (int, bool, error) {
+	if depth > maxValueComparisonDepth {
+		return 0, false, newRuntimeError(ErrLimitExceeded, "value comparison depth exceeds limit %d", maxValueComparisonDepth)
+	}
 	if err := st.step(); err != nil {
 		return 0, false, err
 	}
-	a = normalizeNumber(a)
-	b = normalizeNumber(b)
+	a = normalizeNumber(unwrapTypedNil(a))
+	b = normalizeNumber(unwrapTypedNil(b))
 
-	// NaN is never <, <=, >, >= anything.
 	if af, ok := a.(float64); ok && math.IsNaN(af) {
 		return 0, false, nil
 	}
@@ -855,8 +983,6 @@ func phpCompare(st *evalState, a, b any) (int, bool, error) {
 		return 0, false, nil
 	}
 
-	// Bool or null comparison: convert both to bool (PHP rule when either is bool/null,
-	// except null vs string/number where null acts like "" or 0).
 	if a == nil && b == nil {
 		return 0, true, nil
 	}
@@ -873,27 +999,39 @@ func phpCompare(st *evalState, a, b any) (int, bool, error) {
 		return compareBools(toBool(a), false), true, nil
 	}
 
-	// Both numbers.
 	if isNumericValue(a) && isNumericValue(b) {
 		return compareNumbers(a, b), true, nil
 	}
 
-	// Both strings: numeric comparison if both are numeric strings, else bytewise.
 	if as, aok := a.(string); aok {
 		if bs, bok := b.(string); bok {
-			if an, anOk := parseNumericString(as); anOk {
-				if bn, bnOk := parseNumericString(bs); bnOk {
+			an, anOk, err := parseNumericString(st, as)
+			if err != nil {
+				return 0, false, err
+			}
+			if anOk {
+				bn, bnOk, err := parseNumericString(st, bs)
+				if err != nil {
+					return 0, false, err
+				}
+				if bnOk {
 					return compareNumbers(an, bn), true, nil
 				}
+			}
+			if err := st.addSteps(min(len(as), len(bs)) / 4096); err != nil {
+				return 0, false, err
 			}
 			return strings.Compare(as, bs), true, nil
 		}
 	}
 
-	// Number vs string (PHP 8: numeric string compares numerically; non-numeric string compares as string > number).
 	if isNumericValue(a) {
 		if bs, ok := b.(string); ok {
-			if bn, ok := parseNumericString(bs); ok {
+			bn, ok, err := parseNumericString(st, bs)
+			if err != nil {
+				return 0, false, err
+			}
+			if ok {
 				return compareNumbers(a, bn), true, nil
 			}
 			as, _ := toString(a)
@@ -902,7 +1040,11 @@ func phpCompare(st *evalState, a, b any) (int, bool, error) {
 	}
 	if isNumericValue(b) {
 		if as, ok := a.(string); ok {
-			if an, ok := parseNumericString(as); ok {
+			an, ok, err := parseNumericString(st, as)
+			if err != nil {
+				return 0, false, err
+			}
+			if ok {
 				return compareNumbers(an, b), true, nil
 			}
 			bs, _ := toString(b)
@@ -910,35 +1052,8 @@ func phpCompare(st *evalState, a, b any) (int, bool, error) {
 		}
 	}
 
-	// Arrays: compare by length first, then elements.
 	if isArrayLikeValue(a) && isArrayLikeValue(b) {
-		la, ok1 := arrayToMap(a)
-		lb, ok2 := arrayToMap(b)
-		if ok1 && ok2 {
-			if len(la) < len(lb) {
-				return -1, true, nil
-			}
-			if len(la) > len(lb) {
-				return 1, true, nil
-			}
-			for k, va := range la {
-				vb, exists := lb[k]
-				if !exists {
-					return 0, false, nil
-				}
-				c, valid, err := phpCompare(st, va, vb)
-				if err != nil {
-					return 0, false, err
-				}
-				if !valid {
-					return 0, false, nil
-				}
-				if c != 0 {
-					return c, true, nil
-				}
-			}
-			return 0, true, nil
-		}
+		return compareArraysDepth(st, a, b, depth+1)
 	}
 
 	return 0, false, nil
@@ -954,9 +1069,10 @@ func compareBools(a, b bool) int {
 	return 1
 }
 
-// arrayKey normalizes a key according to PHP array key rules:
+// normalizePHPArrayKey normalizes a key according to PHP array key rules:
 // canonical decimal int strings ("0", "-5") -> int64, float -> int64, bool -> int64(0|1), nil -> "".
 func normalizePHPArrayKey(k any) (any, error) {
+	k = unwrapTypedNil(k)
 	if k == nil {
 		return "", nil
 	}
@@ -964,10 +1080,7 @@ func normalizePHPArrayKey(k any) (any, error) {
 	case int64:
 		return x, nil
 	case float64:
-		if math.IsNaN(x) || math.IsInf(x, 0) {
-			return int64(0), nil
-		}
-		return int64(x), nil
+		return floatToInt64(x), nil
 	case bool:
 		if x {
 			return int64(1), nil
@@ -986,7 +1099,7 @@ func normalizePHPArrayKey(k any) (any, error) {
 // parseCanonicalPHPIntKey parses canonical decimal integer strings that PHP
 // converts to integer array keys ("0", "42", "-7"), rejecting "+1", "01", " 1".
 func parseCanonicalPHPIntKey(s string) (int64, bool) {
-	if s == "" {
+	if s == "" || len(s) > 20 {
 		return 0, false
 	}
 	if s == "0" {
@@ -1014,254 +1127,576 @@ func parseCanonicalPHPIntKey(s string) (int64, bool) {
 	return iv, true
 }
 
-// arrayValues extracts values from an array-like container for `in`/`not in`.
-func arrayValues(v any) ([]any, bool) {
-	switch x := v.(type) {
+// arrayLen returns the element count of any built-in slice, map, or *OrderedMap.
+func arrayLen(v any) (int, bool) {
+	switch x := unwrapTypedNil(v).(type) {
 	case []any:
-		return x, true
+		return len(x), true
 	case []string:
-		out := make([]any, len(x))
-		for i, e := range x {
-			out[i] = e
-		}
-		return out, true
+		return len(x), true
 	case []int:
-		out := make([]any, len(x))
-		for i, e := range x {
-			out[i] = int64(e)
-		}
-		return out, true
+		return len(x), true
 	case []int64:
-		out := make([]any, len(x))
-		for i, e := range x {
-			out[i] = e
-		}
-		return out, true
+		return len(x), true
 	case []float64:
-		out := make([]any, len(x))
-		for i, e := range x {
-			out[i] = e
-		}
-		return out, true
+		return len(x), true
 	case []bool:
-		out := make([]any, len(x))
-		for i, e := range x {
-			out[i] = e
-		}
-		return out, true
+		return len(x), true
 	case map[string]any:
-		out := make([]any, 0, len(x))
-		for _, e := range x {
-			out = append(out, e)
-		}
-		return out, true
+		return len(x), true
 	case map[int]any:
-		out := make([]any, 0, len(x))
-		for _, e := range x {
-			out = append(out, e)
-		}
-		return out, true
+		return len(x), true
 	case map[int64]any:
-		out := make([]any, 0, len(x))
-		for _, e := range x {
-			out = append(out, e)
-		}
-		return out, true
+		return len(x), true
 	case map[any]any:
-		out := make([]any, 0, len(x))
-		for _, e := range x {
-			out = append(out, e)
-		}
-		return out, true
+		return len(x), true
+	case *OrderedMap:
+		return x.Len(), true
 	default:
-		return nil, false
+		return 0, false
 	}
 }
 
-func arrayToMap(v any) (map[any]any, bool) {
-	switch x := v.(type) {
+// sliceElementAccess returns length and direct index accessor when v is a list slice.
+func sliceElementAccess(v any) (int, func(int) any, bool) {
+	switch x := unwrapTypedNil(v).(type) {
 	case []any:
-		m := make(map[any]any, len(x))
-		for i, e := range x {
-			m[int64(i)] = e
-		}
-		return m, true
+		return len(x), func(i int) any { return x[i] }, true
 	case []string:
-		m := make(map[any]any, len(x))
-		for i, e := range x {
-			m[int64(i)] = e
-		}
-		return m, true
+		return len(x), func(i int) any { return x[i] }, true
 	case []int:
-		m := make(map[any]any, len(x))
-		for i, e := range x {
-			m[int64(i)] = int64(e)
-		}
-		return m, true
+		return len(x), func(i int) any { return int64(x[i]) }, true
 	case []int64:
-		m := make(map[any]any, len(x))
-		for i, e := range x {
-			m[int64(i)] = e
-		}
-		return m, true
+		return len(x), func(i int) any { return x[i] }, true
 	case []float64:
-		m := make(map[any]any, len(x))
-		for i, e := range x {
-			m[int64(i)] = e
-		}
-		return m, true
+		return len(x), func(i int) any { return x[i] }, true
 	case []bool:
-		m := make(map[any]any, len(x))
-		for i, e := range x {
-			m[int64(i)] = e
-		}
-		return m, true
-	case map[string]any:
-		m := make(map[any]any, len(x))
-		for k, e := range x {
-			nk, err := normalizePHPArrayKey(k)
-			if err != nil {
-				m[k] = e
-			} else {
-				m[nk] = e
-			}
-		}
-		return m, true
-	case map[int]any:
-		m := make(map[any]any, len(x))
-		for k, e := range x {
-			m[int64(k)] = e
-		}
-		return m, true
-	case map[int64]any:
-		m := make(map[any]any, len(x))
-		for k, e := range x {
-			m[k] = e
-		}
-		return m, true
-	case map[any]any:
-		m := make(map[any]any, len(x))
-		for k, e := range x {
-			nk, err := normalizePHPArrayKey(k)
-			if err != nil {
-				m[k] = e
-			} else {
-				m[nk] = e
-			}
-		}
-		return m, true
+		return len(x), func(i int) any { return x[i] }, true
 	default:
-		return nil, false
+		return 0, nil, false
 	}
 }
 
-func arraysEqual(st *evalState, a, b any, strict bool) (bool, error) {
-	ma, ok1 := arrayToMap(a)
-	mb, ok2 := arrayToMap(b)
+// iterateArrayEntries iterates all (normalizedKey, value) entries of any
+// built-in array/map/*OrderedMap in deterministic order, charging st.step()
+// per element and avoiding uncharged full copies for slices and *OrderedMap.
+// For unordered Go maps, keys are sorted deterministically after checking the
+// step and memory budget.
+func iterateArrayEntries(st *evalState, v any, fn func(key, val any) (stop bool, err error)) (bool, error) {
+	if n, get, ok := sliceElementAccess(v); ok {
+		for i := 0; i < n; i++ {
+			if err := st.step(); err != nil {
+				return true, err
+			}
+			stop, err := fn(int64(i), get(i))
+			if err != nil || stop {
+				return true, err
+			}
+		}
+		return true, nil
+	}
+
+	switch x := unwrapTypedNil(v).(type) {
+	case *OrderedMap:
+		for _, ent := range x.entries {
+			if err := st.step(); err != nil {
+				return true, err
+			}
+			stop, err := fn(ent.Key, ent.Value)
+			if err != nil || stop {
+				return true, err
+			}
+		}
+		return true, nil
+
+	case map[string]any:
+		if err := st.addSteps(len(x)); err != nil {
+			return true, err
+		}
+		if err := st.chargeMemory(len(x) * 16); err != nil {
+			return true, err
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		seen := make(map[any]struct{}, len(x))
+		for _, k := range keys {
+			nk, err := normalizePHPArrayKey(k)
+			if err != nil {
+				return true, err
+			}
+			if _, dup := seen[nk]; dup {
+				return true, newRuntimeError(ErrRuntime, "ambiguous normalized map keys")
+			}
+			seen[nk] = struct{}{}
+			stop, err := fn(nk, x[k])
+			if err != nil || stop {
+				return true, err
+			}
+		}
+		return true, nil
+
+	case map[int]any:
+		if err := st.addSteps(len(x)); err != nil {
+			return true, err
+		}
+		if err := st.chargeMemory(len(x) * 8); err != nil {
+			return true, err
+		}
+		keys := make([]int, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Ints(keys)
+		for _, k := range keys {
+			stop, err := fn(int64(k), x[k])
+			if err != nil || stop {
+				return true, err
+			}
+		}
+		return true, nil
+
+	case map[int64]any:
+		if err := st.addSteps(len(x)); err != nil {
+			return true, err
+		}
+		if err := st.chargeMemory(len(x) * 8); err != nil {
+			return true, err
+		}
+		keys := make([]int64, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+		for _, k := range keys {
+			stop, err := fn(k, x[k])
+			if err != nil || stop {
+				return true, err
+			}
+		}
+		return true, nil
+
+	case map[any]any:
+		if err := st.addSteps(len(x)); err != nil {
+			return true, err
+		}
+		if err := st.chargeMemory(len(x) * 32); err != nil {
+			return true, err
+		}
+		entries := make([]MapEntry, 0, len(x))
+		seen := make(map[any]struct{}, len(x))
+		for k, val := range x {
+			nk, err := normalizePHPArrayKey(k)
+			if err != nil {
+				return true, err
+			}
+			if _, dup := seen[nk]; dup {
+				return true, newRuntimeError(ErrRuntime, "ambiguous normalized map keys")
+			}
+			seen[nk] = struct{}{}
+			entries = append(entries, MapEntry{Key: nk, Value: val})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return compareNormalizedKeys(entries[i].Key, entries[j].Key) < 0
+		})
+		for _, ent := range entries {
+			stop, err := fn(ent.Key, ent.Value)
+			if err != nil || stop {
+				return true, err
+			}
+		}
+		return true, nil
+
+	default:
+		return false, nil
+	}
+}
+
+func compareNormalizedKeys(a, b any) int {
+	ai, aInt := a.(int64)
+	bi, bInt := b.(int64)
+	if aInt && bInt {
+		if ai < bi {
+			return -1
+		}
+		if ai > bi {
+			return 1
+		}
+		return 0
+	}
+	if aInt != bInt {
+		if aInt {
+			return -1
+		}
+		return 1
+	}
+	as, _ := a.(string)
+	bs, _ := b.(string)
+	return strings.Compare(as, bs)
+}
+
+func lookupNormalizedKey(container, nk any) (any, bool, error) {
+	if n, get, ok := sliceElementAccess(container); ok {
+		ik, isInt := nk.(int64)
+		if !isInt || ik < 0 || ik >= int64(n) {
+			return nil, false, nil
+		}
+		return get(int(ik)), true, nil
+	}
+	switch x := unwrapTypedNil(container).(type) {
+	case *OrderedMap:
+		if x == nil || x.index == nil {
+			return nil, false, nil
+		}
+		idx, ok := x.index[nk]
+		if !ok {
+			return nil, false, nil
+		}
+		return x.entries[idx].Value, true, nil
+	case map[string]any:
+		var sk string
+		switch k := nk.(type) {
+		case string:
+			sk = k
+		case int64:
+			sk = strconv.FormatInt(k, 10)
+		default:
+			return nil, false, nil
+		}
+		v, ok := x[sk]
+		return v, ok, nil
+	case map[int]any:
+		ik, isInt := nk.(int64)
+		if !isInt || ik < math.MinInt || ik > math.MaxInt {
+			return nil, false, nil
+		}
+		v, ok := x[int(ik)]
+		return v, ok, nil
+	case map[int64]any:
+		ik, isInt := nk.(int64)
+		if !isInt {
+			return nil, false, nil
+		}
+		v, ok := x[ik]
+		return v, ok, nil
+	case map[any]any:
+		if v, ok := x[nk]; ok {
+			return v, true, nil
+		}
+		if ik, isInt := nk.(int64); isInt {
+			if ik >= math.MinInt && ik <= math.MaxInt {
+				if v, ok := x[int(ik)]; ok {
+					return v, true, nil
+				}
+			}
+			if v, ok := x[strconv.FormatInt(ik, 10)]; ok {
+				return v, true, nil
+			}
+		}
+		return nil, false, nil
+	default:
+		return nil, false, nil
+	}
+}
+
+func arraysEqualDepth(st *evalState, a, b any, strict bool, depth int) (bool, error) {
+	la, ok1 := arrayLen(a)
+	lb, ok2 := arrayLen(b)
 	if !ok1 || !ok2 {
 		return false, nil
 	}
-	if len(ma) != len(mb) {
+	if la != lb {
 		return false, nil
 	}
-	for k, va := range ma {
-		vb, exists := mb[k]
-		if !exists {
-			return false, nil
-		}
-		var eq bool
-		var err error
-		if strict {
-			eq, err = phpStrictEqual(st, va, vb)
-		} else {
-			eq, err = phpLooseEqual(st, va, vb)
-		}
-		if err != nil {
-			return false, err
-		}
-		if !eq {
-			return false, nil
+	if la == 0 {
+		return true, nil
+	}
+
+	// Fast direct path for two list slices (zero map allocation).
+	if na, getA, isSliceA := sliceElementAccess(a); isSliceA {
+		if _, getB, isSliceB := sliceElementAccess(b); isSliceB {
+			for i := 0; i < na; i++ {
+				var eq bool
+				var err error
+				if strict {
+					eq, err = phpStrictEqualDepth(st, getA(i), getB(i), depth)
+				} else {
+					eq, err = phpLooseEqualDepth(st, getA(i), getB(i), depth)
+				}
+				if err != nil || !eq {
+					return false, err
+				}
+			}
+			return true, nil
 		}
 	}
-	return true, nil
+
+	// Strict equality preserves insertion order on *OrderedMap (matching PHP's ===).
+	if strict {
+		omA, isOMA := unwrapTypedNil(a).(*OrderedMap)
+		omB, isOMB := unwrapTypedNil(b).(*OrderedMap)
+		if isOMA && isOMB {
+			for i := range omA.entries {
+				if omA.entries[i].Key != omB.entries[i].Key {
+					return false, nil
+				}
+				eq, err := phpStrictEqualDepth(st, omA.entries[i].Value, omB.entries[i].Value, depth)
+				if err != nil || !eq {
+					return false, err
+				}
+			}
+			return true, nil
+		}
+	}
+
+	// General bounded comparison across mixed slices / *OrderedMap / native Go maps.
+	allMatch := true
+	idx := 0
+	omB, strictOrderB := unwrapTypedNil(b).(*OrderedMap)
+	_, err := iterateArrayEntries(st, a, func(k, va any) (bool, error) {
+		if strict && strictOrderB {
+			if idx >= len(omB.entries) || omB.entries[idx].Key != k {
+				allMatch = false
+				return true, nil
+			}
+			vb := omB.entries[idx].Value
+			idx++
+			eq, err := phpStrictEqualDepth(st, va, vb, depth)
+			if err != nil {
+				return true, err
+			}
+			if !eq {
+				allMatch = false
+				return true, nil
+			}
+			return false, nil
+		}
+
+		vb, exists, err := lookupNormalizedKey(b, k)
+		if err != nil {
+			return true, err
+		}
+		if !exists {
+			allMatch = false
+			return true, nil
+		}
+		var eq bool
+		if strict {
+			eq, err = phpStrictEqualDepth(st, va, vb, depth)
+		} else {
+			eq, err = phpLooseEqualDepth(st, va, vb, depth)
+		}
+		if err != nil {
+			return true, err
+		}
+		if !eq {
+			allMatch = false
+			return true, nil
+		}
+		return false, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return allMatch, nil
+}
+
+func compareArraysDepth(st *evalState, a, b any, depth int) (int, bool, error) {
+	la, ok1 := arrayLen(a)
+	lb, ok2 := arrayLen(b)
+	if !ok1 || !ok2 {
+		return 0, false, nil
+	}
+	if la < lb {
+		return -1, true, nil
+	}
+	if la > lb {
+		return 1, true, nil
+	}
+	if la == 0 {
+		return 0, true, nil
+	}
+
+	// Fast direct index path for two slices.
+	if na, getA, isSliceA := sliceElementAccess(a); isSliceA {
+		if _, getB, isSliceB := sliceElementAccess(b); isSliceB {
+			for i := 0; i < na; i++ {
+				c, valid, err := phpCompareDepth(st, getA(i), getB(i), depth)
+				if err != nil || !valid {
+					return 0, false, err
+				}
+				if c != 0 {
+					return c, true, nil
+				}
+			}
+			return 0, true, nil
+		}
+	}
+
+	// Deterministic entry-order comparison.
+	cmpResult := 0
+	validResult := true
+	_, err := iterateArrayEntries(st, a, func(k, va any) (bool, error) {
+		vb, exists, err := lookupNormalizedKey(b, k)
+		if err != nil {
+			return true, err
+		}
+		if !exists {
+			validResult = false
+			return true, nil
+		}
+		c, valid, err := phpCompareDepth(st, va, vb, depth)
+		if err != nil {
+			return true, err
+		}
+		if !valid {
+			validResult = false
+			return true, nil
+		}
+		if c != 0 {
+			cmpResult = c
+			return true, nil
+		}
+		return false, nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return cmpResult, validResult, nil
 }
 
 func evalArrayUnion(st *evalState, left, right any) (any, error) {
-	ml, ok1 := arrayToMap(left)
-	mr, ok2 := arrayToMap(right)
+	la, ok1 := arrayLen(left)
+	lb, ok2 := arrayLen(right)
 	if !ok1 || !ok2 {
 		return nil, newRuntimeError(ErrType, "array union requires array operands")
 	}
-	total := len(ml) + len(mr)
-	if err := st.chargeMemory(total * 32); err != nil {
+	if la > st.limits.MaxMemoryBytes/64 || lb > st.limits.MaxMemoryBytes/64-la {
+		return nil, newRuntimeError(ErrLimitExceeded, "array union exceeds maximum memory budget")
+	}
+	total := la + lb
+	if err := st.chargeMemory(total * 64); err != nil {
 		return nil, err
 	}
-	out := make(map[any]any, total)
-	for k, v := range ml {
-		if err := st.step(); err != nil {
-			return nil, err
-		}
-		out[k] = v
+
+	om := NewOrderedMap(total)
+	if _, err := iterateArrayEntries(st, left, func(k, v any) (bool, error) {
+		om.Set(k, v)
+		return false, nil
+	}); err != nil {
+		return nil, err
 	}
-	for k, v := range mr {
-		if err := st.step(); err != nil {
-			return nil, err
+	if _, err := iterateArrayEntries(st, right, func(k, v any) (bool, error) {
+		if _, exists := om.index[k]; !exists {
+			om.Set(k, v)
 		}
-		if _, exists := out[k]; !exists {
-			out[k] = v
-		}
+		return false, nil
+	}); err != nil {
+		return nil, err
 	}
-	return finalizePHPArray(out), nil
+	return finalizeOrderedMap(om), nil
 }
 
-func finalizePHPArray(m map[any]any) any {
-	if len(m) == 0 {
+// finalizeOrderedMap returns []any when om is empty or has sequential integer
+// keys 0..n-1 in order; otherwise returns om directly without allocating a
+// second map container.
+func finalizeOrderedMap(om *OrderedMap) any {
+	if om == nil || len(om.entries) == 0 {
 		return []any{}
 	}
 	isList := true
-	allStrings := true
-	for i := 0; i < len(m); i++ {
-		if _, ok := m[int64(i)]; !ok {
+	for i, ent := range om.entries {
+		ik, ok := ent.Key.(int64)
+		if !ok || ik != int64(i) {
 			isList = false
 			break
 		}
 	}
 	if isList {
-		list := make([]any, len(m))
-		for i := range list {
-			list[i] = m[int64(i)]
+		list := make([]any, len(om.entries))
+		for i, ent := range om.entries {
+			list[i] = ent.Value
 		}
 		return list
 	}
-	for k := range m {
-		if _, ok := k.(string); !ok {
-			allStrings = false
-			break
-		}
-	}
-	if allStrings {
-		sm := make(map[string]any, len(m))
-		for k, v := range m {
-			sm[k.(string)] = v
-		}
-		return sm
-	}
-	return m
+	return om
 }
 
+// evalInArray implements strict in_array($needle, $haystack, true) by iterating
+// the native container directly without copying it into a temporary slice.
 func evalInArray(st *evalState, needle, haystack any) (bool, error) {
-	vals, ok := arrayValues(haystack)
-	if !ok {
+	if n, get, ok := sliceElementAccess(haystack); ok {
+		for i := 0; i < n; i++ {
+			eq, err := phpStrictEqual(st, needle, get(i))
+			if err != nil {
+				return false, err
+			}
+			if eq {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
+	switch x := unwrapTypedNil(haystack).(type) {
+	case *OrderedMap:
+		for _, ent := range x.entries {
+			eq, err := phpStrictEqual(st, needle, ent.Value)
+			if err != nil {
+				return false, err
+			}
+			if eq {
+				return true, nil
+			}
+		}
+		return false, nil
+	case map[string]any:
+		for _, elem := range x {
+			eq, err := phpStrictEqual(st, needle, elem)
+			if err != nil {
+				return false, err
+			}
+			if eq {
+				return true, nil
+			}
+		}
+		return false, nil
+	case map[int]any:
+		for _, elem := range x {
+			eq, err := phpStrictEqual(st, needle, elem)
+			if err != nil {
+				return false, err
+			}
+			if eq {
+				return true, nil
+			}
+		}
+		return false, nil
+	case map[int64]any:
+		for _, elem := range x {
+			eq, err := phpStrictEqual(st, needle, elem)
+			if err != nil {
+				return false, err
+			}
+			if eq {
+				return true, nil
+			}
+		}
+		return false, nil
+	case map[any]any:
+		for _, elem := range x {
+			eq, err := phpStrictEqual(st, needle, elem)
+			if err != nil {
+				return false, err
+			}
+			if eq {
+				return true, nil
+			}
+		}
+		return false, nil
+	default:
 		return false, newRuntimeError(ErrType, "in operator expects an array on the right-hand side, got %T", haystack)
 	}
-	for _, elem := range vals {
-		eq, err := phpStrictEqual(st, needle, elem)
-		if err != nil {
-			return false, err
-		}
-		if eq {
-			return true, nil
-		}
-	}
-	return false, nil
 }

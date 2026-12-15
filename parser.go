@@ -145,6 +145,9 @@ func (p *Parser) Lint(stream *TokenStream, names []string, flags ParseFlags) err
 // list of variable names referenced by the expression.
 // nameAliases maps expression variable name -> resolved evaluation key when provided.
 func (p *Parser) parseWithVariables(stream *TokenStream, names []string, nameAliases map[string]string, flags ParseFlags) (Node, []string, error) {
+	if stream == nil || len(stream.tokens) == 0 {
+		return nil, nil, NewSyntaxError("Unexpected end of expression.", 1, "", "", nil)
+	}
 	nameSet := make(map[string]struct{}, len(names)+len(nameAliases))
 	proposals := make([]string, 0, len(names)+len(nameAliases))
 	for _, n := range names {
@@ -658,7 +661,6 @@ func (s *parseState) parsePostfixExpression(node Node) (Node, error) {
 				node = &GetAttrNode{
 					Target:     node,
 					Attribute:  arg,
-					Arguments:  &ArgumentsNode{},
 					Type:       ArrayCall,
 					IsNullSafe: true,
 				}
@@ -674,7 +676,7 @@ func (s *parseState) parsePostfixExpression(node Node) (Node, error) {
 					return nil, err
 				}
 				attr := &ConstantNode{Value: tokStr, IsIdentifier: true, IsNullSafe: isNullSafe}
-				args := &ArgumentsNode{}
+				var args *ArgumentsNode
 				accessType := PropertyCall
 				if s.stream.Current().Test(TokenPunctuation, "(") {
 					accessType = MethodCall
@@ -715,7 +717,6 @@ func (s *parseState) parsePostfixExpression(node Node) (Node, error) {
 			node = &GetAttrNode{
 				Target:    node,
 				Attribute: arg,
-				Arguments: &ArgumentsNode{},
 				Type:      ArrayCall,
 			}
 

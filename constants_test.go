@@ -99,9 +99,8 @@ func TestConstantFunctionProvider(t *testing.T) {
 			if !errors.Is(err, el.ErrRuntime) {
 				t.Fatalf("expected ErrRuntime, got %v", err)
 			}
-			want := `Constant "` + tc.constKey + `" is not allowed.`
-			if err.Error() != want {
-				t.Errorf("err = %q, want %q", err.Error(), want)
+			if err.Error() != "Constant is not allowed." {
+				t.Errorf("err = %q, want %q", err.Error(), "Constant is not allowed.")
 			}
 		})
 	}

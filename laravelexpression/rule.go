@@ -94,6 +94,9 @@ func (r ValidationRule) Validate(ctx context.Context, field validation.Field) er
 		return field.Fail(msg)
 	}
 
+	if len(text) > engine.Limits().MaxExpressionLength {
+		return field.Fail(msg)
+	}
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}

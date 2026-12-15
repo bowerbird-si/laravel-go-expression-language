@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 )
 
 type evalStateKey struct{}
@@ -27,21 +28,28 @@ type evalState struct {
 	limits     Limits
 	functions  map[string]FunctionFunc
 	values     map[string]any
-	regexCache *lruCache[string, *compiledRegex]
+	regexCache *regexCacheManager
 	steps      int
 	memBytes   int
 }
 
 func (s *evalState) step() error {
+	return s.addSteps(1)
+}
+
+func (s *evalState) addSteps(n int) error {
 	if s.ctx != nil {
 		if err := s.ctx.Err(); err != nil {
 			return err
 		}
 	}
-	s.steps++
-	if s.steps > s.limits.MaxSteps {
+	if n <= 0 {
+		return nil
+	}
+	if n > s.limits.MaxSteps-s.steps {
 		return newRuntimeError(ErrLimitExceeded, "evaluation exceeded the maximum step limit of %d", s.limits.MaxSteps)
 	}
+	s.steps += n
 	return nil
 }
 
@@ -68,9 +76,9 @@ func (s *evalState) eval(node Node) (any, error) {
 	case *NameNode:
 		val, ok := s.values[n.Name]
 		if !ok {
-			return nil, newRuntimeError(ErrRuntime, `Variable "%s" is not defined.`, n.Name)
+			return nil, newRuntimeError(ErrRuntime, `Variable "%s" is not defined.`, truncateDiagnostic(n.Name, 64))
 		}
-		return normalizeNumber(val), nil
+		return normalizeNumber(unwrapTypedNil(val)), nil
 
 	case *NullCoalescedNameNode:
 		return nil, nil
@@ -103,7 +111,7 @@ func (s *evalState) eval(node Node) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if leftVal != nil {
+		if unwrapTypedNil(leftVal) != nil {
 			return leftVal, nil
 		}
 		return s.eval(n.Right)
@@ -176,7 +184,7 @@ func (s *evalState) evalBinary(n *BinaryNode) (any, error) {
 	case "..":
 		return evalRange(s, left, right)
 	case "**":
-		return evalPow(left, right)
+		return evalPow(s, left, right)
 	case "contains":
 		ls, err := toString(left)
 		if err != nil {
@@ -186,7 +194,10 @@ func (s *evalState) evalBinary(n *BinaryNode) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return stringContains(ls, rs), nil
+		if err := s.addSteps(1 + (len(ls)+len(rs))/4096); err != nil {
+			return nil, err
+		}
+		return strings.Contains(ls, rs), nil
 	case "starts with":
 		ls, err := toString(left)
 		if err != nil {
@@ -196,7 +207,10 @@ func (s *evalState) evalBinary(n *BinaryNode) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return stringStartsWith(ls, rs), nil
+		if err := s.addSteps(1 + len(rs)/4096); err != nil {
+			return nil, err
+		}
+		return strings.HasPrefix(ls, rs), nil
 	case "ends with":
 		ls, err := toString(left)
 		if err != nil {
@@ -206,7 +220,10 @@ func (s *evalState) evalBinary(n *BinaryNode) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return stringEndsWith(ls, rs), nil
+		if err := s.addSteps(1 + len(rs)/4096); err != nil {
+			return nil, err
+		}
+		return strings.HasSuffix(ls, rs), nil
 	case "matches":
 		return s.evalMatches(left, right)
 	case "|", "^", "&", "<<", ">>":
@@ -242,41 +259,18 @@ func (s *evalState) evalBinary(n *BinaryNode) (any, error) {
 	case "+":
 		return evalAdd(s, left, right)
 	case "-":
-		return evalSub(left, right)
+		return evalSub(s, left, right)
 	case "~":
 		return evalConcat(s, left, right)
 	case "*":
-		return evalMul(left, right)
+		return evalMul(s, left, right)
 	case "/":
-		return evalDiv(left, right)
+		return evalDiv(s, left, right)
 	case "%":
-		return evalMod(left, right)
+		return evalMod(s, left, right)
 	default:
 		return nil, newRuntimeError(ErrRuntime, `BinaryNode does not support the "%s" operator.`, n.Operator)
 	}
-}
-
-func stringContains(haystack, needle string) bool {
-	if len(needle) == 0 {
-		return true
-	}
-	if len(needle) > len(haystack) {
-		return false
-	}
-	for i := 0; i <= len(haystack)-len(needle); i++ {
-		if haystack[i:i+len(needle)] == needle {
-			return true
-		}
-	}
-	return false
-}
-
-func stringStartsWith(s, prefix string) bool {
-	return len(s) >= len(prefix) && s[:len(prefix)] == prefix
-}
-
-func stringEndsWith(s, suffix string) bool {
-	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }
 
 func (s *evalState) evalMatches(subjectVal, patternVal any) (int64, error) {
@@ -288,34 +282,36 @@ func (s *evalState) evalMatches(subjectVal, patternVal any) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-
-	var compiled *compiledRegex
-	if s.regexCache != nil {
-		if cached, hit := s.regexCache.get(pat); hit {
-			compiled = cached
-		}
+	// Check both pattern and subject bounds BEFORE cache lookup or compilation.
+	if len(pat) > s.limits.MaxRegexLength {
+		return 0, newSyntaxErrorWithCause(
+			fmt.Sprintf(`Regexp length %d passed to "matches" exceeds maximum allowed length of %d bytes`, len(pat), s.limits.MaxRegexLength),
+			0, "", "", nil, ErrLimitExceeded,
+		)
 	}
-	if compiled == nil {
-		compiled, err = compilePCRERegex(pat, s.limits.MaxRegexLength)
-		if err != nil {
-			return 0, err
-		}
-		if s.regexCache != nil {
-			s.regexCache.set(pat, compiled)
-		}
+	if len(subj) > s.limits.MaxRegexInputBytes {
+		return 0, newRuntimeError(ErrLimitExceeded,
+			`Regexp "%s" passed to "matches" failed: subject length %d exceeds limit %d.`,
+			truncateDiagnostic(pat, 64), len(subj), s.limits.MaxRegexInputBytes,
+		)
 	}
 
-	return compiled.match(pat, subj, s.limits.MaxRegexInputBytes)
+	compiled, err := s.regexCache.getOrCompile(pat, s.limits.MaxRegexLength)
+	if err != nil {
+		return 0, err
+	}
+	return compiled.match(s, pat, subj, s.limits.MaxRegexInputBytes)
 }
 
 func (s *evalState) evalArray(n *ArrayNode) (any, error) {
 	if len(n.Elements) == 0 {
 		return []any{}, nil
 	}
-	if err := s.chargeMemory(len(n.Elements) * 32); err != nil {
+	// Charge conservatively for both entry storage and map index overhead.
+	if err := s.chargeMemory(len(n.Elements) * 64); err != nil {
 		return nil, err
 	}
-	m := make(map[any]any, len(n.Elements))
+	om := NewOrderedMap(len(n.Elements))
 	for _, el := range n.Elements {
 		kVal, err := s.eval(el.Key)
 		if err != nil {
@@ -329,9 +325,9 @@ func (s *evalState) evalArray(n *ArrayNode) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		m[nk] = vVal
+		om.Set(nk, vVal)
 	}
-	return finalizePHPArray(m), nil
+	return finalizeOrderedMap(om), nil
 }
 
 func (s *evalState) evalFunction(n *FunctionNode) (any, error) {
@@ -341,6 +337,9 @@ func (s *evalState) evalFunction(n *FunctionNode) (any, error) {
 	}
 	var args []any
 	if n.Arguments != nil && len(n.Arguments.Args) > 0 {
+		if err := s.chargeMemory(len(n.Arguments.Args) * 16); err != nil {
+			return nil, err
+		}
 		args = make([]any, len(n.Arguments.Args))
 		for i, argNode := range n.Arguments.Args {
 			v, err := s.eval(argNode)
@@ -354,11 +353,12 @@ func (s *evalState) evalFunction(n *FunctionNode) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return normalizeNumber(res), nil
+	return normalizeNumber(unwrapTypedNil(res)), nil
 }
 
 // evalGetAttrChain evaluates a chain of GetAttrNode accesses while sharing a
-// local shortCircuited flag (never mutating AST nodes).
+// local shortCircuited flag (never mutating AST nodes). Target diagnostics are
+// computed lazily only when an error actually occurs.
 func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any, error) {
 	if err := s.step(); err != nil {
 		return nil, err
@@ -374,6 +374,7 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 	if err != nil {
 		return nil, err
 	}
+	value = unwrapTypedNil(value)
 
 	attrNullSafe := false
 	if cn, ok := n.Attribute.(*ConstantNode); ok && cn.IsNullSafe {
@@ -393,22 +394,22 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 		resolver, isObj := value.(PropertyResolver)
 		if !isObj {
 			if n.IsNullCoalesce && !isObjectValue(value) {
-				// PHP: `$scalar->prop ?? 'default'` evaluates to 'default'.
 				return nil, nil
 			}
 			if !isObjectValue(value) {
 				return nil, newRuntimeError(ErrRuntime,
 					`Unable to get property "%s" of non-object "%s".`,
-					n.Attribute.Dump(), n.Target.Dump(),
+					truncateDiagnostic(n.Attribute.Dump(), 64),
+					truncateDiagnostic(n.Target.Dump(), 128),
 				)
 			}
-			// Object implements MethodInvoker only (no PropertyResolver).
 			if n.IsNullCoalesce {
 				return nil, nil
 			}
 			return nil, newRuntimeError(ErrRuntime,
 				`Unable to get property "%s" of object "%s".`,
-				n.Attribute.Dump(), objectTypeName(value),
+				truncateDiagnostic(n.Attribute.Dump(), 64),
+				objectTypeName(value),
 			)
 		}
 
@@ -426,10 +427,11 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 			}
 			return nil, newRuntimeError(ErrRuntime,
 				`Unable to get property "%s" of object "%s".`,
-				propName, objectTypeName(value),
+				truncateDiagnostic(propName, 64),
+				objectTypeName(value),
 			)
 		}
-		return normalizeNumber(propVal), nil
+		return normalizeNumber(unwrapTypedNil(propVal)), nil
 
 	case MethodCall:
 		if value == nil && attrNullSafe {
@@ -442,7 +444,8 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 		if !isObjectValue(value) {
 			return nil, newRuntimeError(ErrRuntime,
 				`Unable to call method "%s" of non-object "%s".`,
-				n.Attribute.Dump(), n.Target.Dump(),
+				truncateDiagnostic(n.Attribute.Dump(), 64),
+				truncateDiagnostic(n.Target.Dump(), 128),
 			)
 		}
 
@@ -454,12 +457,16 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 		if !ok {
 			return nil, newRuntimeError(ErrRuntime,
 				`Unable to call method "%s" of object "%s".`,
-				methodName, objectTypeName(value),
+				truncateDiagnostic(methodName, 64),
+				objectTypeName(value),
 			)
 		}
 
 		var args []any
 		if n.Arguments != nil && len(n.Arguments.Args) > 0 {
+			if err := s.chargeMemory(len(n.Arguments.Args) * 16); err != nil {
+				return nil, err
+			}
 			args = make([]any, len(n.Arguments.Args))
 			for i, argNode := range n.Arguments.Args {
 				v, err := s.eval(argNode)
@@ -477,10 +484,11 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 		if !found {
 			return nil, newRuntimeError(ErrRuntime,
 				`Unable to call method "%s" of object "%s".`,
-				methodName, objectTypeName(value),
+				truncateDiagnostic(methodName, 64),
+				objectTypeName(value),
 			)
 		}
-		return normalizeNumber(res), nil
+		return normalizeNumber(unwrapTypedNil(res)), nil
 
 	case ArrayCall:
 		if value == nil && (n.IsNullSafe || *shortCircuited) {
@@ -489,14 +497,14 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 		}
 
 		// Match Symfony GetAttrNode.php line 231:
-		// if (!is_array($value) && !$value instanceof ArrayAccess && (!$isNullCoalesce || is_object($value)))
-		// Note: PHP also permits string offset access in coalesce/normal subscript.
+		// PHP rejects string subscripting when isNullCoalesce is false, and permits
+		// string offset lookup only under null-coalescing (e.g. `foo?.[0] ?? "default"`).
 		_, isStr := value.(string)
-		if !isArrayLikeValue(value) && !isStr {
+		if !isArrayLikeValue(value) && !(isStr && n.IsNullCoalesce) {
 			if !n.IsNullCoalesce || isObjectValue(value) {
 				return nil, newRuntimeError(ErrRuntime,
 					`Unable to get an item of non-array "%s".`,
-					n.Target.Dump(),
+					truncateDiagnostic(n.Target.Dump(), 128),
 				)
 			}
 			// Scalar/null under null-coalesce: evaluate key first (matching Symfony's
@@ -511,13 +519,24 @@ func (s *evalState) evalGetAttrChain(n *GetAttrNode, shortCircuited *bool) (any,
 		if err != nil {
 			return nil, err
 		}
-		return evalSubscriptLookup(value, keyVal, n.IsNullCoalesce, n.Target.Dump())
+		return evalSubscriptLookup(value, keyVal, n.IsNullCoalesce, n.Target)
 	}
 
 	return nil, newRuntimeError(ErrRuntime, "unsupported GetAttrNode access type %d", n.Type)
 }
 
-func evalSubscriptLookup(container, key any, isNullCoalesce bool, targetDump string) (any, error) {
+func evalSubscriptLookup(container, key any, isNullCoalesce bool, targetNode Node) (any, error) {
+	if om, ok := container.(*OrderedMap); ok {
+		v, found := om.Get(key)
+		if !found {
+			if isNullCoalesce {
+				return nil, nil
+			}
+			return nil, newRuntimeError(ErrRuntime, "Undefined array key.")
+		}
+		return normalizeNumber(unwrapTypedNil(v)), nil
+	}
+
 	if aa, ok := container.(ArrayAccess); ok {
 		if isNullCoalesce {
 			if !aa.OffsetExists(key) {
@@ -527,23 +546,22 @@ func evalSubscriptLookup(container, key any, isNullCoalesce bool, targetDump str
 			if err != nil {
 				return nil, err
 			}
-			return normalizeNumber(v), nil
+			return normalizeNumber(unwrapTypedNil(v)), nil
 		}
 		v, err := aa.OffsetGet(key)
 		if err != nil {
 			return nil, err
 		}
-		return normalizeNumber(v), nil
+		return normalizeNumber(unwrapTypedNil(v)), nil
 	}
 
 	if str, ok := container.(string); ok {
-		// String offset access: integer index into bytes (matching PHP $str[$idx]).
 		idx, err := toStringOffset(key)
 		if err != nil {
 			if isNullCoalesce {
 				return nil, nil
 			}
-			return nil, newRuntimeError(ErrRuntime, `Unable to get an item of non-array "%s".`, targetDump)
+			return nil, newRuntimeError(ErrRuntime, `Unable to get an item of non-array "%s".`, truncateDiagnostic(targetNode.Dump(), 128))
 		}
 		if idx < 0 {
 			idx = int64(len(str)) + idx
@@ -565,20 +583,11 @@ func evalSubscriptLookup(container, key any, isNullCoalesce bool, targetDump str
 		return nil, err
 	}
 
-	switch c := container.(type) {
-	case []any:
-		return sliceLookup(len(c), func(i int) any { return c[i] }, nk, isNullCoalesce)
-	case []string:
-		return sliceLookup(len(c), func(i int) any { return c[i] }, nk, isNullCoalesce)
-	case []int:
-		return sliceLookup(len(c), func(i int) any { return int64(c[i]) }, nk, isNullCoalesce)
-	case []int64:
-		return sliceLookup(len(c), func(i int) any { return c[i] }, nk, isNullCoalesce)
-	case []float64:
-		return sliceLookup(len(c), func(i int) any { return c[i] }, nk, isNullCoalesce)
-	case []bool:
-		return sliceLookup(len(c), func(i int) any { return c[i] }, nk, isNullCoalesce)
+	if n, get, ok := sliceElementAccess(container); ok {
+		return sliceLookup(n, get, nk, isNullCoalesce)
+	}
 
+	switch c := container.(type) {
 	case map[string]any:
 		sk, err := toString(key)
 		if err != nil {
@@ -592,9 +601,9 @@ func evalSubscriptLookup(container, key any, isNullCoalesce bool, targetDump str
 			if isNullCoalesce {
 				return nil, nil
 			}
-			return nil, newRuntimeError(ErrRuntime, `Undefined array key "%s".`, sk)
+			return nil, newRuntimeError(ErrRuntime, "Undefined array key.")
 		}
-		return normalizeNumber(v), nil
+		return normalizeNumber(unwrapTypedNil(v)), nil
 
 	case map[int]any:
 		ik, ok := nk.(int64)
@@ -602,16 +611,16 @@ func evalSubscriptLookup(container, key any, isNullCoalesce bool, targetDump str
 			if isNullCoalesce {
 				return nil, nil
 			}
-			return nil, newRuntimeError(ErrRuntime, `Undefined array key "%v".`, nk)
+			return nil, newRuntimeError(ErrRuntime, "Undefined array key.")
 		}
 		v, exists := c[int(ik)]
 		if !exists {
 			if isNullCoalesce {
 				return nil, nil
 			}
-			return nil, newRuntimeError(ErrRuntime, `Undefined array key %d.`, ik)
+			return nil, newRuntimeError(ErrRuntime, "Undefined array key.")
 		}
-		return normalizeNumber(v), nil
+		return normalizeNumber(unwrapTypedNil(v)), nil
 
 	case map[int64]any:
 		ik, ok := nk.(int64)
@@ -619,36 +628,36 @@ func evalSubscriptLookup(container, key any, isNullCoalesce bool, targetDump str
 			if isNullCoalesce {
 				return nil, nil
 			}
-			return nil, newRuntimeError(ErrRuntime, `Undefined array key "%v".`, nk)
+			return nil, newRuntimeError(ErrRuntime, "Undefined array key.")
 		}
 		v, exists := c[ik]
 		if !exists {
 			if isNullCoalesce {
 				return nil, nil
 			}
-			return nil, newRuntimeError(ErrRuntime, `Undefined array key %d.`, ik)
+			return nil, newRuntimeError(ErrRuntime, "Undefined array key.")
 		}
-		return normalizeNumber(v), nil
+		return normalizeNumber(unwrapTypedNil(v)), nil
 
 	case map[any]any:
 		if v, exists := c[nk]; exists {
-			return normalizeNumber(v), nil
+			return normalizeNumber(unwrapTypedNil(v)), nil
 		}
 		if ik, ok := nk.(int64); ok && ik >= math.MinInt && ik <= math.MaxInt {
 			if v, exists := c[int(ik)]; exists {
-				return normalizeNumber(v), nil
+				return normalizeNumber(unwrapTypedNil(v)), nil
 			}
 		}
 		if v, exists := c[key]; exists {
-			return normalizeNumber(v), nil
+			return normalizeNumber(unwrapTypedNil(v)), nil
 		}
 		if isNullCoalesce {
 			return nil, nil
 		}
-		return nil, newRuntimeError(ErrRuntime, `Undefined array key "%v".`, nk)
+		return nil, newRuntimeError(ErrRuntime, `Undefined array key "%s".`, truncateDiagnostic(fmt.Sprint(nk), 64))
 	}
 
-	return nil, newRuntimeError(ErrRuntime, `Unable to get an item of non-array "%s".`, targetDump)
+	return nil, newRuntimeError(ErrRuntime, `Unable to get an item of non-array "%s".`, truncateDiagnostic(targetNode.Dump(), 128))
 }
 
 func sliceLookup(length int, get func(int) any, nk any, isNullCoalesce bool) (any, error) {
@@ -657,17 +666,17 @@ func sliceLookup(length int, get func(int) any, nk any, isNullCoalesce bool) (an
 		if isNullCoalesce {
 			return nil, nil
 		}
-		return nil, newRuntimeError(ErrRuntime, `Undefined array key "%v".`, nk)
+		return nil, newRuntimeError(ErrRuntime, `Undefined array key "%s".`, truncateDiagnostic(fmt.Sprint(nk), 64))
 	}
-	return normalizeNumber(get(int(ik))), nil
+	return normalizeNumber(unwrapTypedNil(get(int(ik)))), nil
 }
 
 func toStringOffset(k any) (int64, error) {
-	switch x := normalizeNumber(k).(type) {
+	switch x := normalizeNumber(unwrapTypedNil(k)).(type) {
 	case int64:
 		return x, nil
 	case float64:
-		return int64(x), nil
+		return floatToInt64(x), nil
 	case bool:
 		if x {
 			return 1, nil
@@ -677,7 +686,7 @@ func toStringOffset(k any) (int64, error) {
 		if iv, ok := parseCanonicalPHPIntKey(x); ok {
 			return iv, nil
 		}
-		return 0, newRuntimeError(ErrType, "illegal string offset %q", x)
+		return 0, newRuntimeError(ErrType, "illegal string offset")
 	default:
 		return 0, newRuntimeError(ErrType, "illegal string offset type %T", k)
 	}

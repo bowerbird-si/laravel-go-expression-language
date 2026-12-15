@@ -4,6 +4,8 @@ package expressionlanguage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"net/url"
 	"sort"
@@ -14,6 +16,13 @@ import (
 
 // Version is the version of this module.
 const Version = "0.1.0"
+
+// Input budget caps for variable/alias declarations passed to Parse, Lint, or
+// Evaluate, enforced before copying, sorting, or building cache keys.
+const (
+	maxVariableNames     = 4096
+	maxVariableNameBytes = 256 * 1024
+)
 
 // Expression wraps a raw expression source string.
 //
@@ -41,13 +50,17 @@ type ParsedExpression struct {
 	expression string
 	nodes      Node
 	variables  []string
+	policyHash [32]byte
+	parseKey   [32]byte
+	validated  bool
 }
 
-// NewParsedExpression constructs a [*ParsedExpression] from source and root AST node.
+// NewParsedExpression constructs a [*ParsedExpression] from source and a deep
+// copy of nodes so caller mutations cannot alter the stored AST.
 func NewParsedExpression(expression string, nodes Node) *ParsedExpression {
 	return &ParsedExpression{
 		expression: expression,
-		nodes:      nodes,
+		nodes:      cloneNode(nodes),
 	}
 }
 
@@ -59,14 +72,15 @@ func (p *ParsedExpression) String() string {
 	return p.expression
 }
 
-// Nodes returns the root AST [Node].
+// Nodes returns a detached deep copy of the root AST [Node] so callers can
+// inspect the tree without mutating cached expressions across requests.
 //
 // PHP equivalent: ParsedExpression::getNodes().
 func (p *ParsedExpression) Nodes() Node {
-	if p == nil {
+	if p == nil || p.nodes == nil {
 		return nil
 	}
-	return p.nodes
+	return cloneNode(p.nodes)
 }
 
 // Dump renders the parsed AST back into canonical expression syntax.
@@ -115,6 +129,8 @@ func WithLimits(limits Limits) Option {
 
 // WithCache configures an external parsed-expression [Cache] checked after the
 // bounded in-memory LRU cache (matching Symfony's CacheItemPoolInterface).
+// Cached entries are verified against this engine's policy fingerprint and
+// exact collision-free parse tuple before reuse.
 func WithCache(cache Cache) Option {
 	return func(c *engineConfig) error {
 		c.cache = cache
@@ -173,13 +189,14 @@ type ExpressionLanguage struct {
 	limits     Limits
 	lexer      *Lexer
 	extCache   Cache
-	memCache   *lruCache[string, *ParsedExpression]
-	regexCache *lruCache[string, *compiledRegex]
+	memCache   *lruCache[[32]byte, *ParsedExpression]
+	regexCache *regexCacheManager
 
-	mu        sync.RWMutex
-	locked    bool
-	functions map[string]FunctionFunc
-	parser    *Parser
+	mu         sync.RWMutex
+	locked     bool
+	functions  map[string]FunctionFunc
+	parser     *Parser
+	policyHash [32]byte
 }
 
 // New constructs an [*ExpressionLanguage] with [DefaultLimits], the default
@@ -206,9 +223,9 @@ func New(opts ...Option) (*ExpressionLanguage, error) {
 		return nil, err
 	}
 
-	var memCache *lruCache[string, *ParsedExpression]
+	var memCache *lruCache[[32]byte, *ParsedExpression]
 	if !cfg.disableMemoryCache {
-		memCache = newLRUCache[string, *ParsedExpression](normLimits.MaxCacheEntries)
+		memCache = newLRUCache[[32]byte, *ParsedExpression](normLimits.MaxCacheEntries)
 	}
 
 	el := &ExpressionLanguage{
@@ -216,7 +233,7 @@ func New(opts ...Option) (*ExpressionLanguage, error) {
 		lexer:      lexer,
 		extCache:   cfg.cache,
 		memCache:   memCache,
-		regexCache: newLRUCache[string, *compiledRegex](normLimits.MaxRegexCacheEntries),
+		regexCache: newRegexCacheManager(normLimits.MaxRegexCacheEntries),
 		functions:  make(map[string]FunctionFunc),
 	}
 
@@ -252,10 +269,10 @@ func (e *ExpressionLanguage) Limits() Limits {
 // PHP equivalent: ExpressionLanguage::register($name, $compiler, $evaluator).
 func (e *ExpressionLanguage) Register(name string, evaluator FunctionFunc) error {
 	if name == "" || !isValidPropertyOperator(name) {
-		return fmt.Errorf("%w: invalid function name %q", ErrInvalidConfig, name)
+		return fmt.Errorf("%w: invalid function name %q", ErrInvalidConfig, truncateDiagnostic(name, 64))
 	}
 	if evaluator == nil {
-		return fmt.Errorf("%w: function %q has nil evaluator", ErrInvalidConfig, name)
+		return fmt.Errorf("%w: function %q has nil evaluator", ErrInvalidConfig, truncateDiagnostic(name, 64))
 	}
 
 	e.mu.Lock()
@@ -275,29 +292,44 @@ func (e *ExpressionLanguage) AddFunction(fn Function) error {
 	return e.Register(fn.Name, fn.Evaluator)
 }
 
-// RegisterProvider registers all functions returned by provider. Returns
-// [ErrLocked] if called after Parse, Lint, or Evaluate.
+// RegisterProvider atomically validates and registers all functions returned by
+// provider. If any function is invalid or the engine is locked, no functions
+// from provider are installed.
 //
 // PHP equivalent: ExpressionLanguage::registerProvider(ExpressionFunctionProviderInterface $provider).
 func (e *ExpressionLanguage) RegisterProvider(provider Provider) error {
 	if provider == nil {
 		return nil
 	}
-	for _, fn := range provider.Functions() {
-		if err := e.AddFunction(fn); err != nil {
-			return err
+	fns := provider.Functions()
+	for _, fn := range fns {
+		if fn.Name == "" || !isValidPropertyOperator(fn.Name) {
+			return fmt.Errorf("%w: invalid function name %q", ErrInvalidConfig, truncateDiagnostic(fn.Name, 64))
 		}
+		if fn.Evaluator == nil {
+			return fmt.Errorf("%w: function %q has nil evaluator", ErrInvalidConfig, truncateDiagnostic(fn.Name, 64))
+		}
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.locked {
+		return fmt.Errorf("%w: Registering functions after calling evaluate(), lint() or parse() is not supported", ErrLocked)
+	}
+	for _, fn := range fns {
+		e.functions[fn.Name] = fn.Evaluator
 	}
 	return nil
 }
 
-func (e *ExpressionLanguage) lockAndGetParser() (*Parser, map[string]FunctionFunc) {
+func (e *ExpressionLanguage) lockAndGetParser() (*Parser, map[string]FunctionFunc, [32]byte) {
 	e.mu.RLock()
 	if e.locked && e.parser != nil {
 		p := e.parser
 		fns := e.functions
+		ph := e.policyHash
 		e.mu.RUnlock()
-		return p, fns
+		return p, fns, ph
 	}
 	e.mu.RUnlock()
 
@@ -308,11 +340,13 @@ func (e *ExpressionLanguage) lockAndGetParser() (*Parser, map[string]FunctionFun
 		for k := range e.functions {
 			names = append(names, k)
 		}
+		sort.Strings(names)
 		p, _ := NewParserWithLimits(names, e.limits)
 		e.parser = p
+		e.policyHash = computePolicyHash(e.limits, names)
 		e.locked = true
 	}
-	return e.parser, e.functions
+	return e.parser, e.functions, e.policyHash
 }
 
 // Parse lexes and parses expression against allowed variable names, caching the
@@ -337,23 +371,77 @@ func (e *ExpressionLanguage) ParseWithAliases(expression string, names []string,
 	return e.parseInternal(expression, names, nameAliases, flags)
 }
 
-func (e *ExpressionLanguage) parseInternal(expression string, names []string, nameAliases map[string]string, flags ParseFlags) (*ParsedExpression, error) {
-	parser, _ := e.lockAndGetParser()
-	cacheKey := buildCacheKey(expression, names, nameAliases, flags)
+func (e *ExpressionLanguage) validateInputBudgets(expression string, names []string, nameAliases map[string]string) error {
+	if len(expression) > e.limits.MaxExpressionLength {
+		return newSyntaxErrorWithCause(
+			fmt.Sprintf("Expression length %d exceeds the maximum allowed length of %d bytes.", len(expression), e.limits.MaxExpressionLength),
+			0, "", "", nil, ErrLimitExceeded,
+		)
+	}
+	totalNames := len(names) + len(nameAliases)
+	if totalNames > maxVariableNames {
+		return newSyntaxErrorWithCause(
+			fmt.Sprintf("Variable declaration count %d exceeds maximum allowed count of %d.", totalNames, maxVariableNames),
+			0, "", "", nil, ErrLimitExceeded,
+		)
+	}
+	totalBytes := 0
+	for _, n := range names {
+		totalBytes += len(n)
+		if totalBytes > maxVariableNameBytes {
+			return newSyntaxErrorWithCause(
+				fmt.Sprintf("Variable declaration bytes exceed maximum allowed limit of %d.", maxVariableNameBytes),
+				0, "", "", nil, ErrLimitExceeded,
+			)
+		}
+	}
+	for k, v := range nameAliases {
+		totalBytes += len(k) + len(v)
+		if totalBytes > maxVariableNameBytes {
+			return newSyntaxErrorWithCause(
+				fmt.Sprintf("Variable declaration bytes exceed maximum allowed limit of %d.", maxVariableNameBytes),
+				0, "", "", nil, ErrLimitExceeded,
+			)
+		}
+	}
+	return nil
+}
 
-	if e.memCache != nil {
-		if cached, ok := e.memCache.get(cacheKey); ok {
+func (e *ExpressionLanguage) parseInternal(expression string, names []string, nameAliases map[string]string, flags ParseFlags) (*ParsedExpression, error) {
+	parser, _, policyHash := e.lockAndGetParser()
+
+	// Enforce source length and variable declaration budgets BEFORE sorting or
+	// allocating cache keys.
+	if err := e.validateInputBudgets(expression, names, nameAliases); err != nil {
+		return nil, err
+	}
+
+	useMem := e.memCache != nil
+	useExt := e.extCache != nil
+
+	var parseKey [32]byte
+	if useMem || useExt {
+		parseKey = computeParseKey(expression, names, nameAliases, flags)
+	}
+
+	if useMem {
+		if cached, ok := e.memCache.get(parseKey); ok && cached != nil && cached.validated && cached.policyHash == policyHash && cached.parseKey == parseKey {
 			return cached, nil
 		}
 	}
 
-	if e.extCache != nil {
-		encodedKey := encodeCacheKey(cacheKey)
-		if cached, ok := e.extCache.Get(encodedKey); ok && cached != nil {
-			if e.memCache != nil {
-				e.memCache.set(cacheKey, cached)
+	var extKey string
+	if useExt {
+		extKey = encodeCacheKey(buildLegacyCacheKey(expression, names, nameAliases, flags))
+		if cached, ok := e.extCache.Get(extKey); ok && cached != nil {
+			// Accept external cache hit ONLY if it was validated under this exact
+			// engine policy (limits + function registry) and collision-free parse tuple.
+			if cached.validated && cached.policyHash == policyHash && cached.parseKey == parseKey {
+				if useMem {
+					e.memCache.set(parseKey, cached)
+				}
+				return cached, nil
 			}
-			return cached, nil
 		}
 	}
 
@@ -370,13 +458,16 @@ func (e *ExpressionLanguage) parseInternal(expression string, names []string, na
 		expression: expression,
 		nodes:      node,
 		variables:  vars,
+		policyHash: policyHash,
+		parseKey:   parseKey,
+		validated:  true,
 	}
 
-	if e.extCache != nil {
-		e.extCache.Set(encodeCacheKey(cacheKey), parsed)
+	if useExt {
+		e.extCache.Set(extKey, parsed)
 	}
-	if e.memCache != nil {
-		e.memCache.set(cacheKey, parsed)
+	if useMem {
+		e.memCache.set(parseKey, parsed)
 	}
 
 	return parsed, nil
@@ -394,7 +485,10 @@ func (e *ExpressionLanguage) Lint(expression string, names []string) error {
 //
 // PHP equivalent: ExpressionLanguage::lint($expression, array $names, int $flags).
 func (e *ExpressionLanguage) LintWithFlags(expression string, names []string, flags ParseFlags) error {
-	parser, _ := e.lockAndGetParser()
+	parser, _, _ := e.lockAndGetParser()
+	if err := e.validateInputBudgets(expression, names, nil); err != nil {
+		return err
+	}
 	stream, err := e.lexer.Tokenize(expression)
 	if err != nil {
 		return err
@@ -412,13 +506,34 @@ func (e *ExpressionLanguage) Evaluate(expression string, values map[string]any) 
 // EvaluateContext parses (with caching) and evaluates expression against values,
 // respecting context cancellation and deadlines.
 func (e *ExpressionLanguage) EvaluateContext(ctx context.Context, expression string, values map[string]any) (any, error) {
+	_, _, _ = e.lockAndGetParser()
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 	}
+	if len(expression) > e.limits.MaxExpressionLength {
+		return nil, newSyntaxErrorWithCause(
+			fmt.Sprintf("Expression length %d exceeds the maximum allowed length of %d bytes.", len(expression), e.limits.MaxExpressionLength),
+			0, "", "", nil, ErrLimitExceeded,
+		)
+	}
+	if len(values) > maxVariableNames {
+		return nil, newSyntaxErrorWithCause(
+			fmt.Sprintf("Variable count %d exceeds maximum allowed count of %d.", len(values), maxVariableNames),
+			0, "", "", nil, ErrLimitExceeded,
+		)
+	}
 	names := make([]string, 0, len(values))
+	totalBytes := 0
 	for k := range values {
+		totalBytes += len(k)
+		if totalBytes > maxVariableNameBytes {
+			return nil, newSyntaxErrorWithCause(
+				fmt.Sprintf("Variable name bytes exceed maximum allowed limit of %d.", maxVariableNameBytes),
+				0, "", "", nil, ErrLimitExceeded,
+			)
+		}
 		names = append(names, k)
 	}
 	parsed, err := e.Parse(expression, names)
@@ -436,8 +551,11 @@ func (e *ExpressionLanguage) EvaluateParsed(parsed *ParsedExpression, values map
 }
 
 // EvaluateParsedContext evaluates an already-parsed [*ParsedExpression] against
-// values, respecting context cancellation and deadlines.
+// values, respecting context cancellation and deadlines. Foreign or manually
+// constructed ASTs are validated against this engine's limits and registered
+// functions before evaluation.
 func (e *ExpressionLanguage) EvaluateParsedContext(ctx context.Context, parsed *ParsedExpression, values map[string]any) (any, error) {
+	_, fns, policyHash := e.lockAndGetParser()
 	if parsed == nil || parsed.nodes == nil {
 		return nil, newRuntimeError(ErrInvalidConfig, "parsed expression is nil")
 	}
@@ -447,7 +565,12 @@ func (e *ExpressionLanguage) EvaluateParsedContext(ctx context.Context, parsed *
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	_, fns := e.lockAndGetParser()
+
+	if !parsed.validated || parsed.policyHash != policyHash {
+		if err := validateAST(parsed.nodes, e.limits, fns); err != nil {
+			return nil, err
+		}
+	}
 
 	st := &evalState{
 		ctx:        ctx,
@@ -461,10 +584,86 @@ func (e *ExpressionLanguage) EvaluateParsedContext(ctx context.Context, parsed *
 	return st.eval(parsed.nodes)
 }
 
-// buildCacheKey builds a deterministic cache key matching Symfony's
-// ExpressionLanguage::parse() key construction (sorted names, optional alias,
-// optional non-zero flags).
-func buildCacheKey(expression string, names []string, nameAliases map[string]string, flags ParseFlags) string {
+// computePolicyHash binds parsed expressions to the exact parser limits and
+// sorted registered function set of the engine that validated them.
+func computePolicyHash(limits Limits, sortedFunctions []string) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte("el-policy-v1\x00"))
+	writeUint64 := func(v int) {
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(v))
+		_, _ = h.Write(buf[:])
+	}
+	writeUint64(limits.MaxExpressionLength)
+	writeUint64(limits.MaxTokens)
+	writeUint64(limits.MaxNestingDepth)
+	writeUint64(limits.MaxNodes)
+	writeUint64(len(sortedFunctions))
+	for _, name := range sortedFunctions {
+		writeUint64(len(name))
+		_, _ = h.Write([]byte(name))
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+// computeParseKey hashes a collision-free, length-prefixed tuple of
+// (version, expression, deduplicated sorted names, sorted aliases, flags).
+func computeParseKey(expression string, names []string, nameAliases map[string]string, flags ParseFlags) [32]byte {
+	h := sha256.New()
+	writeLenStr := func(s string) {
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(s)))
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write([]byte(s))
+	}
+	writeUint64 := func(v uint64) {
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], v)
+		_, _ = h.Write(buf[:])
+	}
+
+	_, _ = h.Write([]byte("el-parse-v1\x00"))
+	writeLenStr(expression)
+	writeUint64(uint64(flags))
+
+	// Sort and deduplicate plain names.
+	sortedNames := make([]string, len(names))
+	copy(sortedNames, names)
+	sort.Strings(sortedNames)
+	uniqueNames := sortedNames[:0]
+	for i, n := range sortedNames {
+		if i == 0 || n != sortedNames[i-1] {
+			uniqueNames = append(uniqueNames, n)
+		}
+	}
+	writeUint64(uint64(len(uniqueNames)))
+	for _, n := range uniqueNames {
+		writeLenStr(n)
+	}
+
+	// Sort aliases by expression name, encoding key and target with distinct lengths.
+	aliasKeys := make([]string, 0, len(nameAliases))
+	for k := range nameAliases {
+		aliasKeys = append(aliasKeys, k)
+	}
+	sort.Strings(aliasKeys)
+	writeUint64(uint64(len(aliasKeys)))
+	for _, k := range aliasKeys {
+		writeLenStr(k)
+		writeLenStr(nameAliases[k])
+	}
+
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+// buildLegacyCacheKey builds Symfony's raw external cache key format
+// (used for external Cache key lookup, always paired with collision-free
+// policyHash + parseKey verification on hit).
+func buildLegacyCacheKey(expression string, names []string, nameAliases map[string]string, flags ParseFlags) string {
 	type entry struct {
 		exprName string
 		item     string

@@ -93,10 +93,23 @@ func newSyntaxErrorWithCause(message string, cursor int, expression string, subj
 	formatted += "."
 
 	suggestion := ""
-	if subject != "" && len(proposals) > 0 {
+	if subject != "" && len(proposals) > 0 && len(subject) <= 255 {
 		minScore := math.MaxInt
 		guess := ""
+		const maxSuggestionCandidates = 64
+		checked := 0
 		for _, proposal := range proposals {
+			if checked >= maxSuggestionCandidates {
+				break
+			}
+			checked++
+			if len(proposal) > 255 {
+				continue
+			}
+			diff := len(subject) - len(proposal)
+			if diff < -2 || diff > 2 {
+				continue
+			}
 			d := levenshteinBytes(subject, proposal)
 			if d < minScore {
 				minScore = d
@@ -161,6 +174,18 @@ func newRuntimeError(kind error, format string, args ...any) *RuntimeError {
 		Kind:    kind,
 		Message: fmt.Sprintf(format, args...),
 	}
+}
+
+// truncateDiagnostic caps untrusted runtime values interpolated into error
+// messages so huge inputs cannot amplify error allocations or flood logs.
+func truncateDiagnostic(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = 64
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes] + "..."
 }
 
 // levenshteinBytes computes byte-level Levenshtein distance matching PHP's

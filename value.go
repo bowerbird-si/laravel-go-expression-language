@@ -106,6 +106,115 @@ func (o *Object) InvokeMethod(ctx context.Context, name string, args []any) (any
 	return res, true, err
 }
 
+// MapEntry is a single ordered key/value pair inside an [*OrderedMap].
+type MapEntry struct {
+	Key   any
+	Value any
+}
+
+// OrderedMap preserves insertion order for associative arrays evaluated from
+// hash literals (such as `{a: 1, b: 2}`), matching PHP array key-order
+// semantics for strict equality (`===`), relational comparison, and `min`/`max`.
+type OrderedMap struct {
+	entries []MapEntry
+	index   map[any]int
+}
+
+// NewOrderedMap constructs an empty [*OrderedMap] with optional initial capacity.
+func NewOrderedMap(capacity int) *OrderedMap {
+	if capacity < 0 {
+		capacity = 0
+	}
+	return &OrderedMap{
+		entries: make([]MapEntry, 0, capacity),
+		index:   make(map[any]int, capacity),
+	}
+}
+
+// Set inserts or updates key while preserving original insertion order for
+// existing keys (matching PHP associative arrays).
+func (m *OrderedMap) Set(key, value any) {
+	if m.index == nil {
+		m.index = make(map[any]int)
+	}
+	if idx, exists := m.index[key]; exists {
+		m.entries[idx].Value = value
+		return
+	}
+	m.index[key] = len(m.entries)
+	m.entries = append(m.entries, MapEntry{Key: key, Value: value})
+}
+
+// Len returns the number of entries in m.
+func (m *OrderedMap) Len() int {
+	if m == nil {
+		return 0
+	}
+	return len(m.entries)
+}
+
+// Count implements [Countable].
+func (m *OrderedMap) Count() int {
+	return m.Len()
+}
+
+// Get retrieves the value stored under key.
+func (m *OrderedMap) Get(key any) (any, bool) {
+	if m == nil || m.index == nil {
+		return nil, false
+	}
+	nk, err := normalizePHPArrayKey(key)
+	if err != nil {
+		return nil, false
+	}
+	idx, ok := m.index[nk]
+	if !ok {
+		return nil, false
+	}
+	return m.entries[idx].Value, true
+}
+
+// OffsetExists implements [ArrayAccess].
+func (m *OrderedMap) OffsetExists(key any) bool {
+	_, ok := m.Get(key)
+	return ok
+}
+
+// OffsetGet implements [ArrayAccess].
+func (m *OrderedMap) OffsetGet(key any) (any, error) {
+	v, ok := m.Get(key)
+	if !ok {
+		return nil, newRuntimeError(ErrRuntime, "Undefined array key.")
+	}
+	return v, nil
+}
+
+// Entries returns a shallow copy of the ordered key/value entries.
+func (m *OrderedMap) Entries() []MapEntry {
+	if m == nil || len(m.entries) == 0 {
+		return nil
+	}
+	out := make([]MapEntry, len(m.entries))
+	copy(out, m.entries)
+	return out
+}
+
+// ToStringMap converts m to map[string]any when all keys are strings.
+func (m *OrderedMap) ToStringMap() (map[string]any, bool) {
+	if m == nil {
+		return nil, false
+	}
+	out := make(map[string]any, len(m.entries))
+	for _, ent := range m.entries {
+		sk, ok := ent.Key.(string)
+		if !ok {
+			return nil, false
+		}
+		out[sk] = ent.Value
+	}
+	return out, true
+}
+
 // EnumCase represents a PHP unit or backed enum case exposed via
 // [ConstantFunctionProvider] and `enum()`. It implements [PropertyResolver]
 // exposing `.name` (and `.value` for backed enums).
@@ -114,7 +223,7 @@ type EnumCase struct {
 	Enum string
 	// Name is the case name (exposed via `.name`).
 	Name string
-	// Value is the backing value for backed enums (exposed via `.value`).
+	// Value is the backing value for backed enums (string or int64, exposed via `.value`).
 	Value any
 	// Backed reports whether this case has a backing value.
 	Backed bool
@@ -126,8 +235,47 @@ func NewUnitEnumCase(enumType, caseName string) EnumCase {
 }
 
 // NewBackedEnumCase constructs a backed enum case with `.name` and `.value`.
+// PHP backed enums accept string or int backing values.
 func NewBackedEnumCase(enumType, caseName string, value any) EnumCase {
-	return EnumCase{Enum: enumType, Name: caseName, Value: normalizeNumber(value), Backed: true}
+	norm := normalizeNumber(value)
+	switch norm.(type) {
+	case string, int64:
+	default:
+		norm = fmt.Sprint(value)
+	}
+	return EnumCase{Enum: enumType, Name: caseName, Value: norm, Backed: true}
+}
+
+// enumCasesEqual compares two EnumCase values without using Go struct equality
+// on the interface-typed Value field, preventing panics if a caller constructed
+// an EnumCase with a non-comparable Value (such as a slice or map).
+func enumCasesEqual(a, b EnumCase) bool {
+	if a.Enum != b.Enum || a.Name != b.Name || a.Backed != b.Backed {
+		return false
+	}
+	if !a.Backed {
+		return true
+	}
+	av := normalizeNumber(a.Value)
+	bv := normalizeNumber(b.Value)
+	switch ax := av.(type) {
+	case nil:
+		return bv == nil
+	case string:
+		bx, ok := bv.(string)
+		return ok && ax == bx
+	case int64:
+		bx, ok := bv.(int64)
+		return ok && ax == bx
+	case float64:
+		bx, ok := bv.(float64)
+		return ok && ax == bx
+	case bool:
+		bx, ok := bv.(bool)
+		return ok && ax == bx
+	default:
+		return false
+	}
 }
 
 // ResolveProperty implements [PropertyResolver], exposing only `.name` and
@@ -147,9 +295,14 @@ func (e EnumCase) ResolveProperty(name string) (any, bool, error) {
 }
 
 // isObjectValue reports whether v is treated as an object (distinct from arrays
-// and scalars) by GetAttrNode.
+// and scalars) by GetAttrNode. Typed-nil *Object and *EnumCase pointers are
+// treated as nil (non-objects) to prevent method dispatch panics.
 func isObjectValue(v any) bool {
+	v = unwrapTypedNil(v)
 	if v == nil {
+		return false
+	}
+	if _, ok := v.(*OrderedMap); ok {
 		return false
 	}
 	switch v.(type) {
@@ -160,17 +313,39 @@ func isObjectValue(v any) bool {
 	}
 }
 
+// unwrapTypedNil converts known typed-nil pointers to untyped nil so downstream
+// nil checks and method calls never panic.
+func unwrapTypedNil(v any) any {
+	switch x := v.(type) {
+	case *Object:
+		if x == nil {
+			return nil
+		}
+	case *EnumCase:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case *OrderedMap:
+		if x == nil {
+			return nil
+		}
+	}
+	return v
+}
+
 // isArrayLikeValue reports whether v supports PHP array indexing ([]any,
-// typed slices, maps, or ArrayAccess). Strings are handled separately where
-// PHP permits string offset access.
+// typed slices, maps, *OrderedMap, or ArrayAccess). Strings are handled
+// separately where PHP permits string offset access under null-coalescing.
 func isArrayLikeValue(v any) bool {
+	v = unwrapTypedNil(v)
 	if v == nil {
 		return false
 	}
 	switch v.(type) {
 	case []any, []string, []int, []int64, []float64, []bool,
 		map[string]any, map[int]any, map[int64]any, map[any]any,
-		ArrayAccess:
+		*OrderedMap, ArrayAccess:
 		return true
 	default:
 		return false

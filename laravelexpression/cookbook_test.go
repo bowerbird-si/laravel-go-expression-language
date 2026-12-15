@@ -16,18 +16,18 @@ import (
 	"go.laravel.com/web"
 )
 
-type accessPolicyRequest struct {
+type policyPreviewRequest struct {
 	Expression string `json:"expression"`
 }
 
-func (f *accessPolicyRequest) Rules() validation.Rules {
+func (f *policyPreviewRequest) Rules() validation.Rules {
 	return validation.For(f,
 		rule.Field(&f.Expression, rule.Required, laravelexpression.Rule("user", "resource")),
 	)
 }
 
-// TestCookbookAccessPolicyEndpoint backs the HTTP policy evaluation recipe in docs/cookbook.md.
-func TestCookbookAccessPolicyEndpoint(t *testing.T) {
+// TestCookbookPolicyPreviewEndpoint backs the HTTP policy preview recipe in docs/cookbook.md.
+func TestCookbookPolicyPreviewEndpoint(t *testing.T) {
 	t.Parallel()
 
 	client := laraveltest.New(t, laravel.Options{
@@ -39,8 +39,8 @@ func TestCookbookAccessPolicyEndpoint(t *testing.T) {
 		},
 		Routes: laravel.Routes{
 			API: func(r *routing.Router, _ *config.Config) {
-				r.Post("/policies/check", func(r *web.Request) *web.Response {
-					var form accessPolicyRequest
+				r.Post("/policies/preview", func(r *web.Request) *web.Response {
+					var form policyPreviewRequest
 					if err := r.ValidateInto(&form); err != nil {
 						return web.Fail(err)
 					}
@@ -59,22 +59,22 @@ func TestCookbookAccessPolicyEndpoint(t *testing.T) {
 						WithProperty("owner_id", 7).
 						WithProperty("published", true)
 
-					allowed, err := laravelexpression.Evaluate(r, form.Expression, map[string]any{
+					matched, err := laravelexpression.Evaluate(r, form.Expression, map[string]any{
 						"user":     user,
 						"resource": resource,
 					})
 					if err != nil {
-						return web.JSON(map[string]any{"error": err.Error()}).WithStatus(http.StatusBadRequest)
+						return web.JSON(map[string]any{"error": "Expression evaluation failed."}).WithStatus(http.StatusBadRequest)
 					}
-					return web.JSON(map[string]any{"allowed": allowed})
+					return web.JSON(map[string]any{"matched": matched})
 				})
 			},
 		},
 	})
 
-	resp := client.PostJSON("/api/policies/check", map[string]any{
+	resp := client.PostJSON("/api/policies/preview", map[string]any{
 		"expression": `user.hasRole("editor") and (resource.published or resource.owner_id == user.id)`,
 	})
 	resp.AssertStatus(http.StatusOK)
-	resp.AssertJSONPath("allowed", true)
+	resp.AssertJSONPath("matched", true)
 }

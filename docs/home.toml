@@ -1,5 +1,5 @@
 tagline = "Go port of symfony/expression-language: parse, lint, cache, and evaluate expressions with bounded execution."
-lead = "Framework-free, reflection-free Go expression engine plus a Laravel for Go service package and validation rule. Supports the full Symfony 8.2 operator set, custom functions, allow-listed constants and enums, linear-time RE2 regex matching, and default resource limits. Verified against 252 PHP-generated fixtures."
+lead = "Framework-free, reflection-free Go expression engine plus a Laravel for Go service package and validation rule. Supports Symfony 8.2's expression operators, custom functions, allow-listed constants and enums, linear-time RE2 regex matching, and default resource limits. Verified against 252 PHP-generated fixtures."
 install = "go get github.com/bowerbird-si/laravel-go-expression-language"
 
 [[feature]]
@@ -49,7 +49,7 @@ ok, err := el.Evaluate(
 
 [[example]]
 title = "Validate expression fields in Laravel for Go"
-text = "Attach laravelexpression.Rule() to a form struct to reject syntax errors, unknown variables, and unregistered functions."
+text = "Attach laravelexpression.Rule() to a form struct to reject syntax errors, unregistered functions, and disallowed unknown variables."
 lang = "go"
 code = '''
 type RuleForm struct {

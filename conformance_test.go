@@ -785,24 +785,13 @@ func decodeTaggedOutput(t *testing.T, id string, raw json.RawMessage) any {
 	case "map":
 		var entries [][]json.RawMessage
 		_ = json.Unmarshal(tv.V, &entries)
-		allStrings := true
-		tmp := make(map[any]any, len(entries))
+		om := el.NewOrderedMap(len(entries))
 		for _, pair := range entries {
 			k := decodeTaggedOutput(t, id, pair[0])
 			v := decodeTaggedOutput(t, id, pair[1])
-			if _, ok := k.(string); !ok {
-				allStrings = false
-			}
-			tmp[k] = v
+			om.Set(k, v)
 		}
-		if allStrings && len(tmp) > 0 {
-			sm := make(map[string]any, len(tmp))
-			for k, v := range tmp {
-				sm[k.(string)] = v
-			}
-			return sm
-		}
-		return tmp
+		return om
 	case "enum":
 		if len(tv.Value) > 0 && string(tv.Value) != "null" {
 			return el.NewBackedEnumCase(tv.Class, tv.Name, decodeTaggedOutput(t, id, tv.Value))
@@ -852,6 +841,20 @@ func valuesEqualStrict(a, b any) bool {
 		}
 		for i := range al {
 			if !valuesEqualStrict(al[i], bl[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if am, ok := a.(*el.OrderedMap); ok {
+		bm, ok2 := b.(*el.OrderedMap)
+		if !ok2 || am.Len() != bm.Len() {
+			return false
+		}
+		ae := am.Entries()
+		be := bm.Entries()
+		for i := range ae {
+			if !valuesEqualStrict(ae[i].Key, be[i].Key) || !valuesEqualStrict(ae[i].Value, be[i].Value) {
 				return false
 			}
 		}

@@ -153,4 +153,15 @@ func TestValidationRuleStandaloneWithEngine(t *testing.T) {
 	if err := r.Validate(context.Background(), validation.Field{Path: "expr", Present: false}); err != nil {
 		t.Errorf("absent field failed: %v", err)
 	}
+
+	tightLimits := el.DefaultLimits()
+	tightLimits.MaxExpressionLength = 16
+	tightEngine, err := el.New(el.WithLimits(tightLimits))
+	if err != nil {
+		t.Fatalf("New tightEngine: %v", err)
+	}
+	tightRule := laravelexpression.Rule("price").WithEngine(tightEngine)
+	if err := tightRule.Validate(context.Background(), validation.Field{Path: "expr", Present: true, Value: strings.Repeat(" ", 64)}); err == nil {
+		t.Errorf("oversized all-whitespace input passed unexpectedly")
+	}
 }

@@ -2,26 +2,26 @@
 
 Complete, tested recipes for HTTP policy evaluation in Laravel for Go, pre-parsed pricing rules, allow-listed enums, and bounded user filters.
 
-## 1. Access-control policy endpoint in Laravel for Go
+## 1. Policy preview endpoint in Laravel for Go
 
-**Goal:** Validate an expression submitted in a JSON request body against allowed variables and evaluate it against an explicit user and resource object.
+**Goal:** Validate a draft expression submitted in a JSON request body against allowed variables and preview its evaluation against a sample user and resource object. Keep actual authorization policies server-owned rather than accepting access rules from untrusted callers.
 
 **Setup:** Register `laravelexpression.New(...)` in `laravel.Options.Packages` and use `laravelexpression.Rule("user", "resource")` on the form struct.
 
 ```go
-type accessPolicyRequest struct {
+type policyPreviewRequest struct {
 	Expression string `json:"expression"`
 }
 
-func (f *accessPolicyRequest) Rules() validation.Rules {
+func (f *policyPreviewRequest) Rules() validation.Rules {
 	return validation.For(f,
 		rule.Field(&f.Expression, rule.Required, laravelexpression.Rule("user", "resource")),
 	)
 }
 
 func registerRoutes(r *routing.Router, _ *config.Config) {
-	r.Post("/policies/check", func(r *web.Request) *web.Response {
-		var form accessPolicyRequest
+	r.Post("/policies/preview", func(r *web.Request) *web.Response {
+		var form policyPreviewRequest
 		if err := r.ValidateInto(&form); err != nil {
 			return web.Fail(err)
 		}
@@ -40,19 +40,19 @@ func registerRoutes(r *routing.Router, _ *config.Config) {
 			WithProperty("owner_id", 7).
 			WithProperty("published", true)
 
-		allowed, err := laravelexpression.Evaluate(r, form.Expression, map[string]any{
+		matched, err := laravelexpression.Evaluate(r, form.Expression, map[string]any{
 			"user":     user,
 			"resource": resource,
 		})
 		if err != nil {
-			return web.JSON(map[string]any{"error": err.Error()}).WithStatus(http.StatusBadRequest)
+			return web.JSON(map[string]any{"error": "Expression evaluation failed."}).WithStatus(http.StatusBadRequest)
 		}
-		return web.JSON(map[string]any{"allowed": allowed})
+		return web.JSON(map[string]any{"matched": matched})
 	})
 }
 ```
 
-**How it works and pitfalls:** `ValidateInto` rejects unknown variables, unregistered functions, and nesting overflows with HTTP 422 before evaluation runs. Exposing `user` and `resource` through `NewObject` ensures callers can read only the properties and methods you explicitly attach.
+**How it works and pitfalls:** `ValidateInto` rejects unknown variables (except under `??`, which intentionally falls back to the right-hand side), unregistered functions, and nesting overflows with HTTP 422 before evaluation runs. Exposing `user` and `resource` through `NewObject` ensures callers can read only the properties and methods you explicitly attach, and returning a generic error message prevents leaking internal runtime details.
 
 ## 2. Pre-parsed discount rules with a custom function
 

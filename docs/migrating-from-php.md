@@ -21,6 +21,9 @@ el, err := expressionlanguage.New(
 	expressionlanguage.WithFunction(expressionlanguage.NewFunction("lower", func(
 		_ context.Context, _ map[string]any, args []any,
 	) (any, error) {
+		if len(args) != 1 {
+			return nil, fmt.Errorf("lower() expects exactly 1 argument, %d given", len(args))
+		}
 		s, _ := args[0].(string)
 		return strings.ToLower(s), nil
 	})),
@@ -63,5 +66,7 @@ ok, err := el.Evaluate(`lower(user.role) in ["admin", "editor"]`, map[string]any
 - **No `ExpressionFunction::fromPhp()`:** Go has no runtime lookup of global functions by string name. Register explicit Go callbacks via `NewFunction` or `Register`.
 - **No default unrestricted `constant()` or `enum()`:** Deprecated in Symfony 8.2. In Go, `constant()` and `enum()` are available only when you register `NewConstantFunctionProvider(values, allowedPatterns)` with an explicit table of values.
 - **Explicit object exposure (no reflection):** Passing an arbitrary Go struct does not expose its fields or methods to expressions. Wrap exposed fields and callbacks in `*Object` or implement `PropertyResolver` / `MethodInvoker`.
-- **Linear-time RE2 regex engine (`matches`):** Backreferences (`\1`) and lookarounds (`(?=...)`) are rejected with `ErrRegexUnsupported` so untrusted patterns cannot trigger catastrophic backtracking.
-- **Default resource limits:** Expression length, tokens, AST nodes, nesting depth, evaluation steps, range length, string size, memory budget, and regex input size are bounded by default. Adjust them with `WithLimits` if your trusted expressions need larger ceilings.
+- **Linear-time RE2 regex engine (`matches`):** Backreferences (`\1`) and lookarounds (`(?=...)`) are rejected with `ErrRegexUnsupported` so untrusted patterns cannot trigger catastrophic backtracking. Go's RE2 engine always interprets UTF-8 runes rather than raw bytes even without `/u`; add `/u` when you also want strict UTF-8 validation of the pattern and subject. Non-multiline `$` without `/D` matches before an optional trailing newline (`(?:\n?\z)`), matching PHP PCRE.
+- **Strict numeric-string coercion:** Arithmetic and numeric comparisons accept PHP's numeric string grammar (`"42"`, `" 3.14 "`, `"1e5"`). Strings with trailing non-numeric text (such as `"12px"`) return `ErrType` rather than PHP's warning-plus-leading-prefix coercion.
+- **Ordered hash literals:** Expression-created associative arrays (`{a: 1, b: 2}`) evaluate to `*OrderedMap` so insertion order is preserved for strict equality (`===`), relational comparison, and `min`/`max`. Native Go `map[string]any` inputs are compared deterministically in sorted key order.
+- **Default resource limits:** Expression length, tokens, AST nodes, nesting depth, evaluation steps, range length, string size, memory budget, and regex input size and compiled program complexity are bounded by default. Adjust them with `WithLimits` if your trusted expressions need larger ceilings.

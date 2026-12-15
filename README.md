@@ -72,7 +72,8 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 - **No `ExpressionFunction::fromPhp()`:** Go has no runtime lookup of global functions by name. Register explicit Go callbacks with `NewFunction`, `Register`, or `Provider`.
 - **No default unrestricted `constant()` or `enum()`:** Deprecated in Symfony 8.2. Register `NewConstantFunctionProvider(values, allowedPatterns)` to opt in with explicit values and allow-list patterns.
 - **Reflection-free object exposure:** Core code never imports `reflect`. Expose properties and methods explicitly via `*Object`, `PropertyResolver`, or `MethodInvoker`.
-- **Linear-time regexes and resource limits:** `matches` uses Go's RE2 engine (rejecting backreferences and lookarounds to prevent catastrophic backtracking) and default `Limits` cap expression size, nesting depth, evaluation steps, ranges, strings, memory, and regex input.
+- **Linear-time regexes and resource limits:** `matches` uses Go's RE2 engine (rejecting backreferences and lookarounds, operating on UTF-8 runes even without `/u`, and bounding compiled program size) and default `Limits` cap expression size, nesting depth, evaluation steps, ranges, strings, engine allocations, and regex input.
+- **Strict numeric-string coercion and ordered hashes:** Arithmetic rejects strings with trailing non-numeric text (returning `ErrType` instead of PHP's warning + leading-number coercion). Associative hash literals return `*OrderedMap` to preserve PHP key order.
 
 See [Migrating from PHP](docs/migrating-from-php.md) for side-by-side examples and replacements.
 
@@ -91,7 +92,7 @@ See the [guide](docs/index.md) for configuration, cookbook recipes, troubleshoot
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-28 tests · 252 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
+36 tests · 252 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

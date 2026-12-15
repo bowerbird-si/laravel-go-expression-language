@@ -101,11 +101,17 @@ func NewTokenStream(tokens []Token, expression string) *TokenStream {
 
 // Current returns the token at the current cursor position.
 func (s *TokenStream) Current() Token {
+	if s == nil || len(s.tokens) == 0 || s.position < 0 || s.position >= len(s.tokens) {
+		return Token{Type: TokenEOF, Value: nil, Cursor: 1}
+	}
 	return s.tokens[s.position]
 }
 
 // Tokens returns a copy of all tokens in the stream.
 func (s *TokenStream) Tokens() []Token {
+	if s == nil {
+		return nil
+	}
 	out := make([]Token, len(s.tokens))
 	copy(out, s.tokens)
 	return out
@@ -113,17 +119,26 @@ func (s *TokenStream) Tokens() []Token {
 
 // Expression returns the normalized expression string associated with this stream.
 func (s *TokenStream) Expression() string {
+	if s == nil {
+		return ""
+	}
 	return s.expression
 }
 
 // IsEOF reports whether the current token is [TokenEOF].
 func (s *TokenStream) IsEOF() bool {
+	if s == nil || len(s.tokens) == 0 || s.position < 0 || s.position >= len(s.tokens) {
+		return true
+	}
 	return s.tokens[s.position].Type == TokenEOF
 }
 
 // Next advances the stream by one token, returning a [*SyntaxError] if it
 // advances past EOF.
 func (s *TokenStream) Next() error {
+	if s == nil || len(s.tokens) == 0 {
+		return NewSyntaxError("Unexpected end of expression.", 1, "", "", nil)
+	}
 	nextPos := s.position + 1
 	if nextPos >= len(s.tokens) {
 		return NewSyntaxError("Unexpected end of expression.", s.Current().Cursor, s.expression, "", nil)
