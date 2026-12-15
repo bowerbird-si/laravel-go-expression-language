@@ -1,0 +1,88 @@
+tagline = "Go port of symfony/expression-language: parse, lint, cache, and evaluate expressions with bounded execution."
+lead = "Framework-free, reflection-free Go expression engine plus a Laravel for Go service package and validation rule. Supports the full Symfony 8.2 operator set, custom functions, allow-listed constants and enums, linear-time RE2 regex matching, and default resource limits. Verified against 252 PHP-generated fixtures."
+install = "go get github.com/bowerbird-si/laravel-go-expression-language"
+
+[[feature]]
+title = "Full Symfony 8.2 operator set"
+text = "Supports arithmetic, bitwise, loose and strict equality, ranges (..), strict in/not in, starts/ends/contains, matches, ternary, null-safe (?. and ?.[]), and null-coalescing (??)."
+
+[[feature]]
+title = "Reflection-free object sandbox"
+text = "The root package imports only the Go standard library and never imports reflect. Expose only the properties and methods you choose via Object, PropertyResolver, and MethodInvoker."
+
+[[feature]]
+title = "Bounded execution by default"
+text = "Caps expression length, token count, AST depth and node count, evaluation steps, range length, string length, transient memory, and context cancellation."
+
+[[feature]]
+title = "Linear-time regex matching"
+text = "Validates PCRE delimiters and flags and executes matches on Go's RE2 engine so untrusted patterns cannot trigger catastrophic backtracking."
+
+[[feature]]
+title = "Allow-listed functions and constants"
+text = "Registers min, max, and count by default, locks function registration before evaluation, and supports wildcard-filtered constant() and enum() via ConstantFunctionProvider."
+
+[[feature]]
+title = "Laravel for Go integration"
+text = "Install laravelexpression.New(...) to share a locked, LRU-cached engine across requests and validate expression fields with laravelexpression.Rule()."
+
+[[example]]
+title = "Evaluate with explicit object properties"
+text = "Construct an engine, expose properties via NewObject, and evaluate an expression without reflection."
+lang = "go"
+code = '''
+el, err := expressionlanguage.New()
+if err != nil {
+	return err
+}
+
+user := expressionlanguage.NewObject("User").
+	WithProperty("role", "admin").
+	WithProperty("score", 42)
+
+ok, err := el.Evaluate(
+	`user.role in ["admin", "editor"] and user.score >= 40`,
+	map[string]any{"user": user},
+)
+// ok == true
+'''
+
+[[example]]
+title = "Validate expression fields in Laravel for Go"
+text = "Attach laravelexpression.Rule() to a form struct to reject syntax errors, unknown variables, and unregistered functions."
+lang = "go"
+code = '''
+type RuleForm struct {
+	Condition string `json:"condition"`
+}
+
+func (f *RuleForm) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.Condition, rule.Required, laravelexpression.Rule("user", "resource")),
+	)
+}
+'''
+
+[[example]]
+title = "Expose allow-listed constants and backed enums"
+text = "Register NewConstantFunctionProvider with explicit values and wildcard patterns to opt into constant() and enum()."
+lang = "go"
+code = '''
+provider, err := expressionlanguage.NewConstantFunctionProvider(
+	map[string]any{
+		`App\OrderStatus::Paid`: expressionlanguage.NewBackedEnumCase(`App\OrderStatus`, "Paid", "paid"),
+	},
+	[]string{`App\OrderStatus::*`},
+)
+if err != nil {
+	return err
+}
+
+el, err := expressionlanguage.New(expressionlanguage.WithProvider(provider))
+if err != nil {
+	return err
+}
+
+ok, err := el.Evaluate(`status == enum("App\\OrderStatus::Paid").value`, map[string]any{"status": "paid"})
+// ok == true
+'''

@@ -23,12 +23,29 @@ package expressionlanguage_test
 import (
 	"fmt"
 
-	"github.com/bowerbird-si/laravel-go-expression-language"
+	expressionlanguage "github.com/bowerbird-si/laravel-go-expression-language"
 )
 
 // The quick start: the README shows this example, and CI runs it.
 func Example() {
-	fmt.Println(expressionlanguage.Version != "")
+	el, err := expressionlanguage.New()
+	if err != nil {
+		panic(err)
+	}
+
+	user := expressionlanguage.NewObject("User").
+		WithProperty("role", "admin").
+		WithProperty("score", 42)
+
+	result, err := el.Evaluate(
+		`user.role in ["admin", "editor"] and user.score >= 40`,
+		map[string]any{"user": user},
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	fmt.Println(result)
 	// Output: true
 }
 ```
@@ -49,11 +66,21 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 
 ## Differences from PHP
 
-None yet. Every deliberate difference is listed here, with its reason.
+- **No `compile()` or `Compiler`:** PHP's `compile()` emits executable PHP source code, which has no meaning in Go. Use `Parse` to build a cached, immutable `*ParsedExpression` and `Lint` to check syntax.
+- **No `CompiledExpressionLanguage` or `dumpCompiled()`:** Generating and requiring PHP files of static methods has no Go equivalent. Pre-parse expressions at startup and reuse `*ParsedExpression` values concurrently.
+- **No `SerializedParsedExpression`:** PHP's `SerializedParsedExpression` calls `unserialize()` on serialized AST objects. Go caches immutable `*ParsedExpression` values in memory via the LRU or custom `Cache` interface without arbitrary deserialization.
+- **No `ExpressionFunction::fromPhp()`:** Go has no runtime lookup of global functions by name. Register explicit Go callbacks with `NewFunction`, `Register`, or `Provider`.
+- **No default unrestricted `constant()` or `enum()`:** Deprecated in Symfony 8.2. Register `NewConstantFunctionProvider(values, allowedPatterns)` to opt in with explicit values and allow-list patterns.
+- **Reflection-free object exposure:** Core code never imports `reflect`. Expose properties and methods explicitly via `*Object`, `PropertyResolver`, or `MethodInvoker`.
+- **Linear-time regexes and resource limits:** `matches` uses Go's RE2 engine (rejecting backreferences and lookarounds to prevent catastrophic backtracking) and default `Limits` cap expression size, nesting depth, evaluation steps, ranges, strings, memory, and regex input.
+
+See [Migrating from PHP](docs/migrating-from-php.md) for side-by-side examples and replacements.
 
 ## Installation and configuration
 
-See the [guide](https://github.com/bowerbird-si/laravel-go-expression-language/blob/main/docs/index.md).
+Install the module with `go get github.com/bowerbird-si/laravel-go-expression-language`. The root `expressionlanguage` package uses only the Go standard library; import `laravelexpression` and register `laravelexpression.New(...)` in `laravel.Options.Packages` for Laravel for Go integration and form validation (`laravelexpression.Rule(...)`).
+
+See the [guide](docs/index.md) for configuration, cookbook recipes, troubleshooting, and security notes.
 
 ## Compatibility
 
@@ -64,7 +91,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-expression-language/b
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-25 tests · 252 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
+28 tests · 252 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
