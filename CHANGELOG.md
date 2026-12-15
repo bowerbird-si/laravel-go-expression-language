@@ -6,6 +6,10 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Changed
+
+- Reworded two diverged parity reasons in `parity.toml` (`function.builtin_constant_enum` and `cache.serialized_parsed_expression`) to use neutral language describing Go behaviour.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added
